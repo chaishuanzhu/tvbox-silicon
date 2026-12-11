@@ -247,7 +247,6 @@ targets:
     dependencies:
       - package: TVCore
         product: WidgetData
-      - target: YingxiaWidgets-iOS
     postBuildScripts:
       - name: Embed on-device Java runtime
         script: |
@@ -276,7 +275,7 @@ targets:
       ARCHS: arm64
       # The app's bundle ID; its widget extension's is this plus .widgets. Yingxia Beta and Pro set YINGXIA_APP_ID, never
       # PRODUCT_BUNDLE_IDENTIFIER, which would give the extension the app's ID too (Scripts/testflight-upload.sh).
-      YINGXIA_APP_ID: com.jo32.yingxia.ios
+      YINGXIA_APP_ID: com.chaisz.tvbox
       YINGXIA_APP_GROUP: group.$(YINGXIA_APP_ID)
       PRODUCT_BUNDLE_IDENTIFIER: $(YINGXIA_APP_ID)
       # The App Group alone; release scripts pass Config/iOS/iCloud.entitlements and the like (each with the group).
