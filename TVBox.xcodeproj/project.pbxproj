@@ -154,7 +154,7 @@
 		2F15EB7A825E0A9D0F9E03A6 /* MusicAppleViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80C6028F85975A31B1BC1DDD /* MusicAppleViews.swift */; };
 		2F44036052CD8BFEC0255F91 /* MusicVideoViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 065240AFF8C67E1C752C2490 /* MusicVideoViews.swift */; };
 		2F46BE251F004B53430FD516 /* DateComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9644627CBD3EF1CE6A06E228 /* DateComparison.swift */; };
-		2F51E4FD8072CACC78EF8C7A /* YingxiaWidgets-iOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 007A993E4708BC6B0D78980C /* YingxiaWidgets-iOS.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		2F51E4FD8072CACC78EF8C7A /* YingxiaWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 007A993E4708BC6B0D78980C /* YingxiaWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		2F58769982B29FDB6BE2304C /* DiscoverTrailer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74376E0596FEAF3CE3FBE7C8 /* DiscoverTrailer.swift */; };
 		2F95C18CB44C1D8FFD03583F /* BilibiliMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0A2914C1B5B5ABA5F4B25A7 /* BilibiliMark.swift */; };
 		2FBFF2917B5B05512E63C964 /* AppIcons.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9D3CE0B68B0F030C83B0A18 /* AppIcons.swift */; };
@@ -481,7 +481,7 @@
 		8DC762240D57D529EF917F2E /* MusicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 235375CC2420B76124FCEBC2 /* MusicView.swift */; };
 		8EB254B55B70CF8A923D1CD0 /* CloudFilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A0D2EAF4F07329DAB40B97D /* CloudFilesView.swift */; };
 		8EB7EB5EBBC543C38958F165 /* ScriptHost in Resources */ = {isa = PBXBuildFile; fileRef = BB24E05B7991A6EC8248BB34 /* ScriptHost */; };
-		8ECE5CEDC3B3B048B9F05572 /* YingxiaWidgets-macOS.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C8664043685926E7CAEDD2E1 /* YingxiaWidgets-macOS.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		8ECE5CEDC3B3B048B9F05572 /* YingxiaWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C8664043685926E7CAEDD2E1 /* YingxiaWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		8EE42FD3B732D9EAD862BED4 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = D74BB5E54AB0CEC04E377FB3 /* Localizable.strings */; };
 		8F4B0507F9177E6C444CA351 /* MusicServerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE8CE1D260A8DD7C140C919E /* MusicServerViews.swift */; };
 		8F4F2FD39BFE5DCC2C9C4224 /* WidgetMusicViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 472BF3B7C1D64F4F9C37DDE4 /* WidgetMusicViews.swift */; };
@@ -871,7 +871,7 @@
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
-				8ECE5CEDC3B3B048B9F05572 /* YingxiaWidgets-macOS.appex in Embed Foundation Extensions */,
+				8ECE5CEDC3B3B048B9F05572 /* YingxiaWidgets.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -882,7 +882,7 @@
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
-				2F51E4FD8072CACC78EF8C7A /* YingxiaWidgets-iOS.appex in Embed Foundation Extensions */,
+				2F51E4FD8072CACC78EF8C7A /* YingxiaWidgets.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -890,13 +890,13 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		007A993E4708BC6B0D78980C /* YingxiaWidgets-iOS.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = "YingxiaWidgets-iOS.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		007A993E4708BC6B0D78980C /* YingxiaWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YingxiaWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		00A7F29B95E4E662ABCDC94B /* CloudComicViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudComicViews.swift; sourceTree = "<group>"; };
 		00C471D2D671003876D2A4F9 /* XunleiSignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XunleiSignInView.swift; sourceTree = "<group>"; };
 		012E43A47FBC47CA69821674 /* AppShortcuts.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = AppShortcuts.strings; path = "zh-Hans.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
 		023DFFA810889423C7A8485F /* AudienceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudienceView.swift; sourceTree = "<group>"; };
 		0485D196E648CF2910297AB1 /* TabBarScrollUp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabBarScrollUp.swift; sourceTree = "<group>"; };
-		04E8471F5AF8D64B17693833 /* TVBox-tvOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "TVBox-tvOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		04E8471F5AF8D64B17693833 /* TVBox-tvOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "TVBox-tvOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		05175603723415426F66E595 /* TurntableStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurntableStage.swift; sourceTree = "<group>"; };
 		0558AED26E6028C2881DD044 /* PythonHost */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PythonHost; path = build/PythonHost; sourceTree = SOURCE_ROOT; };
 		05C2D01E8E74277AFB47F802 /* SourceFolderViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceFolderViews.swift; sourceTree = "<group>"; };
@@ -958,7 +958,7 @@
 		3A398E8AF0C7E4C94787F4B3 /* Keystone-LLVM.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Keystone-LLVM.txt"; sourceTree = "<group>"; };
 		3AC8C059656D8F78B93B761F /* AppTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTools.swift; sourceTree = "<group>"; };
 		3C899A511017C2ADF63B0A3E /* RecommendationShare.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecommendationShare.swift; sourceTree = "<group>"; };
-		3C95AF876ECA5A35824263D7 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		3C95AF876ECA5A35824263D7 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		3D31855DC36A1B684385C847 /* NovelCurlPager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NovelCurlPager.swift; sourceTree = "<group>"; };
 		3D442D4FB2D2EB656FBBCB2C /* MusicMacBrowse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicMacBrowse.swift; sourceTree = "<group>"; };
 		3F42791CA8181C80E90544BA /* LiquidGlass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlass.swift; sourceTree = "<group>"; };
@@ -1028,7 +1028,7 @@
 		75B036EC33AB3F0991E78CDD /* ExternalSubtitles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalSubtitles.swift; sourceTree = "<group>"; };
 		76143E60685F2F76994F90D7 /* DiscoverSearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverSearchView.swift; sourceTree = "<group>"; };
 		7638BD2C52DFF6521545A485 /* SettingsDashboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsDashboard.swift; sourceTree = "<group>"; };
-		7729755AD38DD49AD151E07E /* turntable-walnut.glb */ = {isa = PBXFileReference; path = "turntable-walnut.glb"; sourceTree = "<group>"; };
+		7729755AD38DD49AD151E07E /* turntable-walnut.glb */ = {isa = PBXFileReference; lastKnownFileType = file; path = "turntable-walnut.glb"; sourceTree = "<group>"; };
 		77D75493765469B6134467AE /* Unicorn-LGPL2.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Unicorn-LGPL2.txt"; sourceTree = "<group>"; };
 		781912838F2DF6F1DD3963CF /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		79ABEF8CC3883B021CEF3CEE /* LivePluginSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePluginSignIn.swift; sourceTree = "<group>"; };
@@ -1080,7 +1080,7 @@
 		9FF8698AC072C0C4458DA4AA /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/Widgets.strings; sourceTree = "<group>"; };
 		A0E5BAF6D854E7CE5DA362D0 /* MangaSourcesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaSourcesView.swift; sourceTree = "<group>"; };
 		A0E8559808CF7D11225EB30B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		A1949BBCB12B568F928F13BC /* TVBox-TopShelf.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = "TVBox-TopShelf.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1949BBCB12B568F928F13BC /* TVBox-TopShelf.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "TVBox-TopShelf.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		A3012FC04D8DAD058B1A5168 /* ThirdPartyNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = ThirdPartyNotices.txt; sourceTree = "<group>"; };
 		A4E18FFBEC57A458AA99025D /* MusicPlaylistViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicPlaylistViews.swift; sourceTree = "<group>"; };
 		A4EB0D74F8DB73E33CC129F8 /* CacheSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CacheSettingsView.swift; sourceTree = "<group>"; };
@@ -1096,7 +1096,7 @@
 		AE533045644D7FCBAF701D1D /* MusicPlaylistImportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicPlaylistImportView.swift; sourceTree = "<group>"; };
 		AFD150AEEA34722E2F2F7E83 /* ColorThemes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColorThemes.swift; sourceTree = "<group>"; };
 		B02574C25DDAD2D2EDA76495 /* AgentToolsQA.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentToolsQA.swift; sourceTree = "<group>"; };
-		B099EC5950AF39FBB5C59579 /* turntable.glb */ = {isa = PBXFileReference; path = turntable.glb; sourceTree = "<group>"; };
+		B099EC5950AF39FBB5C59579 /* turntable.glb */ = {isa = PBXFileReference; lastKnownFileType = file; path = turntable.glb; sourceTree = "<group>"; };
 		B24C3A21F10F41307AF2937E /* MusicIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicIntents.swift; sourceTree = "<group>"; };
 		B2CD4FD12F4DD3AAE1F8592A /* MusicPlayerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicPlayerViews.swift; sourceTree = "<group>"; };
 		B33761B860B18DD0F3CE7FAC /* MangaDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaDetailView.swift; sourceTree = "<group>"; };
@@ -1126,7 +1126,7 @@
 		C3F4B05EFEA87ADFB35ACD57 /* PointsGuideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PointsGuideView.swift; sourceTree = "<group>"; };
 		C3FBB140165AC6F0A60866F5 /* LivePluginQRSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePluginQRSignIn.swift; sourceTree = "<group>"; };
 		C4485F92C6B41867CE0DE257 /* AIUpscaling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUpscaling.swift; sourceTree = "<group>"; };
-		C8664043685926E7CAEDD2E1 /* YingxiaWidgets-macOS.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "YingxiaWidgets-macOS.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
+		C8664043685926E7CAEDD2E1 /* YingxiaWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YingxiaWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		CB0A36B1CE4A39AEDB3A3A80 /* AppLockViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLockViews.swift; sourceTree = "<group>"; };
 		CD3EB3627A26DB28A92F4EEF /* NovelReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NovelReaderView.swift; sourceTree = "<group>"; };
 		CDA2AE335DA91CFDC3903E4B /* LibraryTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryTools.swift; sourceTree = "<group>"; };
@@ -1153,7 +1153,7 @@
 		E84A48E8E87E4B3CC3DCDA8C /* Capstone.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = Capstone.txt; sourceTree = "<group>"; };
 		E8AA0C1F98271E6C894B95F6 /* WidgetListViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetListViews.swift; sourceTree = "<group>"; };
 		E9129983B00A1F634A9D91FA /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
-		E98A015784E934A3CA8E1BB2 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		E98A015784E934A3CA8E1BB2 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		E98CB2995EAD5C41DF54D91B /* WidgetGalleryQA.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetGalleryQA.swift; sourceTree = "<group>"; };
 		EAD3549C5D178AA00074C299 /* SourceCheckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceCheckView.swift; sourceTree = "<group>"; };
 		EBE6334B7CAF1F9B12DD4545 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
@@ -1167,10 +1167,12 @@
 		F29DC4755A320F784A3DBA7E /* MusicOwnQA.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicOwnQA.swift; sourceTree = "<group>"; };
 		F3BE1C0DDC7E09246C2E0A68 /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		F43A8E3DBB135075D0CF9D44 /* Announcements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Announcements.swift; sourceTree = "<group>"; };
+		F5B6FF8130CBB70700BFAF9C /* TVBox-TopShelfRelease.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "TVBox-TopShelfRelease.entitlements"; sourceTree = "<group>"; };
+		F5B6FF8230CBB75100BFAF9C /* TVBox-tvOSRelease.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "TVBox-tvOSRelease.entitlements"; sourceTree = "<group>"; };
 		F5B93943A92248AD063A7AE4 /* HeroCover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeroCover.swift; sourceTree = "<group>"; };
 		F714C204B589F33E2806EDF8 /* TMDBViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TMDBViews.swift; sourceTree = "<group>"; };
 		F7898344F0F148BEF9310BC2 /* DateComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DateComparison.swift; sourceTree = "<group>"; };
-		F7D32FD5D631B4C58A2C3022 /* TVBox-iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "TVBox-iOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		F7D32FD5D631B4C58A2C3022 /* TVBox-iOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "TVBox-iOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		FAA3BD557773609F9C5109CA /* VideoEnhancement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoEnhancement.swift; sourceTree = "<group>"; };
 		FB5C18C0AD23DAA272DA9412 /* DiscoverTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverTools.swift; sourceTree = "<group>"; };
 		FB8C8A2729B74B279EE60736 /* TVCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TVCore; path = Packages/TVCore; sourceTree = SOURCE_ROOT; };
@@ -1547,6 +1549,8 @@
 		9DD837D999788C26D512B710 = {
 			isa = PBXGroup;
 			children = (
+				F5B6FF8230CBB75100BFAF9C /* TVBox-tvOSRelease.entitlements */,
+				F5B6FF8130CBB70700BFAF9C /* TVBox-TopShelfRelease.entitlements */,
 				F1B927CC6ECB2F8BDFB22287 /* JavaHost */,
 				0558AED26E6028C2881DD044 /* PythonHost */,
 				BB24E05B7991A6EC8248BB34 /* ScriptHost */,
@@ -1574,8 +1578,8 @@
 				2278608DE7AE2FEA27EB51C9 /* TVBox-macOS.app */,
 				A1949BBCB12B568F928F13BC /* TVBox-TopShelf.appex */,
 				04E8471F5AF8D64B17693833 /* TVBox-tvOS.app */,
-				007A993E4708BC6B0D78980C /* YingxiaWidgets-iOS.appex */,
-				C8664043685926E7CAEDD2E1 /* YingxiaWidgets-macOS.appex */,
+				007A993E4708BC6B0D78980C /* YingxiaWidgets.appex */,
+				C8664043685926E7CAEDD2E1 /* YingxiaWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -1699,7 +1703,7 @@
 				D35FF7FE48B7CD1BFE4B39C4 /* WidgetData */,
 			);
 			productName = "YingxiaWidgets-macOS";
-			productReference = C8664043685926E7CAEDD2E1 /* YingxiaWidgets-macOS.appex */;
+			productReference = C8664043685926E7CAEDD2E1 /* YingxiaWidgets.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 		30A036AA0B7CC9BDB73B6532 /* TVBox-iOS */ = {
@@ -1792,7 +1796,7 @@
 				1002403D93F193F2E96D2AAC /* WidgetData */,
 			);
 			productName = "YingxiaWidgets-iOS";
-			productReference = 007A993E4708BC6B0D78980C /* YingxiaWidgets-iOS.appex */;
+			productReference = 007A993E4708BC6B0D78980C /* YingxiaWidgets.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 		ED651BAC28903A6823382E23 /* TVBox-tvOS */ = {
@@ -1832,11 +1836,9 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					26FF6B769E63EF859A57E600 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					30A036AA0B7CC9BDB73B6532 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					6329C5C5F90A7209CE803328 = {
@@ -1844,15 +1846,12 @@
 						ProvisioningStyle = Automatic;
 					};
 					847882D62416AEA2E0DC8A93 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					CED02959DB7BDD9F9DA7CFDA = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					ED651BAC28903A6823382E23 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -3086,6 +3085,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Config/macOS/Widgets.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = "Config/Info-YingxiaWidgets-macOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3097,8 +3097,7 @@
 				PRODUCT_NAME = YingxiaWidgets;
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_ID = com.tvbox.macos;
 			};
 			name = Debug;
 		};
@@ -3192,8 +3191,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID)";
 				SDKROOT = macosx;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_ID = com.tvbox.macos;
 			};
 			name = Release;
 		};
@@ -3205,24 +3203,39 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "$(YINGXIA_APP_ICON)";
 				CODE_SIGN_ENTITLEMENTS = "$(ICLOUD_ENTITLEMENTS)";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include";
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include",
+				);
 				ICLOUD_ENTITLEMENTS = Config/iOS/App.entitlements;
 				INFOPLIST_FILE = "Config/Info-TVBox-iOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a",
+					"-Wl,-export_dynamic",
+					"-lc++",
+					"-lz",
+					"-liconv",
+					"-framework",
+					Security,
+					"-framework",
+					CoreGraphics,
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID)";
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = com.tvbox.ios;
 				SDKROOT = iphoneos;
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				YINGXIA_ALTERNATE_ICONS = "AppIcon-MediaPocketGray AppIcon-MediaLayers AppIcon-PlayTriangle AppIcon-SealMusic AppIcon-ShibaManga AppIcon-CatCinema AppIcon-AnimalTrio AppIcon-Panda AppIcon-Arc AppIcon-Classic AppIcon-Aurora AppIcon-Porcelain AppIcon-Obsidian AppIcon-Azure AppIcon-Daybreak AppIcon-Iris AppIcon-Lagoon AppIcon-RoseQuartz AppIcon-Citrus AppIcon-Cosmic AppIcon-BlackGold AppIcon-Pink";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
 				YINGXIA_APP_ICON = AppIcon;
-				YINGXIA_APP_ID = com.jo32.yingxia.ios;
+				YINGXIA_APP_ID = com.tvbox.ios;
 			};
 			name = Release;
 		};
@@ -3231,6 +3244,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Config/iOS/Widgets.entitlements;
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				INFOPLIST_FILE = "Config/Info-YingxiaWidgets-iOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -3238,12 +3252,12 @@
 					"@executable_path/../../Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID).widgets";
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = com.tvbox.ios.widgets;
 				PRODUCT_NAME = YingxiaWidgets;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.ios;
+				YINGXIA_APP_ID = com.tvbox.ios;
 			};
 			name = Release;
 		};
@@ -3251,14 +3265,15 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
-				CODE_SIGN_ENTITLEMENTS = Config/tvOS/TopShelf.entitlements;
+				CODE_SIGN_ENTITLEMENTS = "TVBox-TopShelfRelease.entitlements";
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				INFOPLIST_FILE = "Config/Info-TVBox-TopShelf.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv.shelf;
+				PRODUCT_BUNDLE_IDENTIFIER = com.tvbox.tv.shelf;
 				SDKROOT = appletvos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3271,6 +3286,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Config/macOS/Widgets.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = "Config/Info-YingxiaWidgets-macOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3279,11 +3295,11 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID).widgets";
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*]" = com.tvbox.macos.widgets;
 				PRODUCT_NAME = YingxiaWidgets;
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_ID = com.tvbox.macos;
 			};
 			name = Release;
 		};
@@ -3293,17 +3309,32 @@
 				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
 				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
-				CODE_SIGN_ENTITLEMENTS = "Config/tvOS/$(ICLOUD_ENTITLEMENTS:file:default=App.entitlements)";
+				CODE_SIGN_ENTITLEMENTS = "TVBox-tvOSRelease.entitlements";
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include";
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include",
+				);
 				INFOPLIST_FILE = "Config/Info-TVBox-tvOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics";
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a",
+					"-Wl,-export_dynamic",
+					"-lc++",
+					"-lz",
+					"-liconv",
+					"-framework",
+					Security,
+					"-framework",
+					CoreGraphics,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.tvbox.tv;
 				SDKROOT = appletvos;
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3315,13 +3346,14 @@
 			buildSettings = {
 				ARCHS = arm64;
 				CODE_SIGN_ENTITLEMENTS = Config/tvOS/TopShelf.entitlements;
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				INFOPLIST_FILE = "Config/Info-TVBox-TopShelf.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv.shelf;
+				PRODUCT_BUNDLE_IDENTIFIER = com.tvbox.tv.shelf;
 				SDKROOT = appletvos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3336,24 +3368,39 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "$(YINGXIA_APP_ICON)";
 				CODE_SIGN_ENTITLEMENTS = "$(ICLOUD_ENTITLEMENTS)";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include";
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include",
+				);
 				ICLOUD_ENTITLEMENTS = Config/iOS/App.entitlements;
 				INFOPLIST_FILE = "Config/Info-TVBox-iOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a",
+					"-Wl,-export_dynamic",
+					"-lc++",
+					"-lz",
+					"-liconv",
+					"-framework",
+					Security,
+					"-framework",
+					CoreGraphics,
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID)";
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = com.tvbox.ios;
 				SDKROOT = iphoneos;
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				YINGXIA_ALTERNATE_ICONS = "AppIcon-MediaPocketGray AppIcon-MediaLayers AppIcon-PlayTriangle AppIcon-SealMusic AppIcon-ShibaManga AppIcon-CatCinema AppIcon-AnimalTrio AppIcon-Panda AppIcon-Arc AppIcon-Classic AppIcon-Aurora AppIcon-Porcelain AppIcon-Obsidian AppIcon-Azure AppIcon-Daybreak AppIcon-Iris AppIcon-Lagoon AppIcon-RoseQuartz AppIcon-Citrus AppIcon-Cosmic AppIcon-BlackGold AppIcon-Pink";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
 				YINGXIA_APP_ICON = AppIcon;
-				YINGXIA_APP_ID = com.jo32.yingxia.ios;
+				YINGXIA_APP_ID = com.tvbox.ios;
 			};
 			name = Debug;
 		};
@@ -3364,16 +3411,31 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
 				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
 				CODE_SIGN_ENTITLEMENTS = "Config/tvOS/$(ICLOUD_ENTITLEMENTS:file:default=App.entitlements)";
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include";
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include",
+				);
 				INFOPLIST_FILE = "Config/Info-TVBox-tvOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics";
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a",
+					"-Wl,-export_dynamic",
+					"-lc++",
+					"-lz",
+					"-liconv",
+					"-framework",
+					Security,
+					"-framework",
+					CoreGraphics,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.tvbox.tv;
 				SDKROOT = appletvos;
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3455,6 +3517,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Config/iOS/Widgets.entitlements;
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				INFOPLIST_FILE = "Config/Info-YingxiaWidgets-iOS.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -3462,12 +3525,12 @@
 					"@executable_path/../../Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID).widgets";
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]" = com.tvbox.ios.widgets;
 				PRODUCT_NAME = YingxiaWidgets;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.ios;
+				YINGXIA_APP_ID = com.tvbox.ios;
 			};
 			name = Debug;
 		};
@@ -3484,8 +3547,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID)";
 				SDKROOT = macosx;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_ID = com.tvbox.macos;
 			};
 			name = Debug;
 		};
