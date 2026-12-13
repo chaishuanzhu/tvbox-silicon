@@ -1044,7 +1044,6 @@ enum SettingsNote {
 
 struct FormSettingsView: View {
     @Environment(Store.self) private var store
-    @Environment(Updates.self) private var updates
     @State private var cloudSummary = ""
     @State private var bilibiliSummary = ""
     @State private var douyinSummary = ""
@@ -1121,11 +1120,6 @@ struct FormSettingsView: View {
             ScrollViewReader { proxy in
             Form { Group {
                 heroSection
-
-            #if !os(iOS)
-            // Who is signed in: their feedback points, and Pro.
-            Section { AccountSettingsRow().settingsAnchor(.account) }
-            #endif
 
             #if !os(iOS)
             Section {
@@ -1549,45 +1543,15 @@ struct FormSettingsView: View {
             // As in the Settings app: one-line rows with their state on the right, and the notes under
             // each group instead of a second line and a small link inside the row.
             Section {
-                // The app itself: its icon, name and version, and the update state on the right; a tap checks for an
-                // update, or shows the one that's waiting. Builds without an update channel show the app alone.
-                if Updates.channel != .none {
-                    Button {
-                        if updates.available.isEmpty { Task { await updates.check(manual: true) } } else { updates.show() }
-                    } label: { appRow(status: true) }
-                    // Rows that act in place still read like the rows around them, not like links.
-                    .tint(.primary)
-                    .disabled(updates.checking)
-                    .settingsAnchor(.softwareUpdate)
-                } else {
-                    appRow(status: false)
-                }
-                if !updates.currentNotes.isEmpty {
-                    Button(action: updates.showCurrentNotes) {
-                        HStack(spacing: 8) {
-                            FormLabel(symbol: "sparkles", tint: .purple, title: L10n.text("What's New in Version %@", updates.displayVersion))
-                                .foregroundStyle(.primary).lineLimit(1)
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                        }
-                    }
-                    .tint(.primary)
-                    .settingsAnchor(.releaseNotes)
-                }
+                appRow()
                 FormLink(symbol: "doc.plaintext.fill", tint: .gray, title: L10n.text("Open Source Licenses")) { LicensesView() }
                     .settingsAnchor(.licenses)
             } header: {
                 Text(L10n.text("About"))
             } footer: {
-                VStack(alignment: .leading, spacing: 0) {
-                    if Updates.channel != .none {
-                        if let title = updates.availableTitle { Text(title) }
-                        else if let checked = updates.lastChecked { Text(L10n.text("Last checked %@", checked.formatted(date: .abbreviated, time: .shortened))) }
-                    }
-                    // The page ends on the copyright, centred, as the hero no longer carries it.
-                    Text(Brand.copyright).font(.caption2).foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity).padding(.top, 28)
-                }
+                // The page ends on the copyright, centred, as the hero no longer carries it.
+                Text(Brand.copyright).font(.caption2).foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity).padding(.top, 28)
             }
             #else
             Section {
@@ -1602,35 +1566,6 @@ struct FormSettingsView: View {
                 }
                 .padding(.vertical, 6)
                 .accessibilityElement(children: .combine)
-                if updates.available.isEmpty, Updates.channel != .none {
-                    LabeledContent {
-                        Button { Task { await updates.check(manual: true) } } label: {
-                            if updates.checking { ProgressView().appControlSize(.small) } else { Text(L10n.text("Check Now")) }
-                        }
-                        .disabled(updates.checking)
-                    } label: {
-                        FormLabel(symbol: "checkmark.circle.fill", tint: .green, title: L10n.text("Yingxia is up to date"),
-                                  subtitle: updates.lastChecked.map { L10n.text("Last checked %@", $0.formatted(date: .abbreviated, time: .shortened)) })
-                    }
-                    .settingsAnchor(.softwareUpdate)
-                }
-                #if os(macOS)
-                if let installer = updates.installer {
-                    Toggle(isOn: Binding(get: { installer.automaticallyInstalls }, set: { installer.automaticallyInstalls = $0 })) {
-                        FormLabel(symbol: "arrow.down.circle.fill", tint: .blue, title: L10n.text("Install Updates Automatically"),
-                                  subtitle: L10n.text("Yingxia downloads updates in the background and installs them the next time it quits."))
-                    }
-                    .settingsSwitch()
-                    .settingsAnchor(.autoInstallUpdates)
-                }
-                #endif
-                if !updates.currentNotes.isEmpty {
-                    Button(action: updates.showCurrentNotes) {
-                        FormLabel(symbol: "sparkles", tint: .purple, title: L10n.text("What's New in Version %@", updates.displayVersion))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }.formRowButton()
-                    .settingsAnchor(.releaseNotes)
-                }
                 FormLink(symbol: "doc.plaintext.fill", tint: .gray, title: L10n.text("Open Source Licenses")) { LicensesView() }
                     .settingsAnchor(.licenses)
             } header: {
@@ -1639,16 +1574,10 @@ struct FormSettingsView: View {
                 if store.extrasUnlocked { Text(supportNote) }
             }
             #endif
-
-            // The thanks read as an appendix: under About, after the version and the licence, so the page
-            // leads with the settings and ends with the credit.
-            if store.extrasUnlocked { ContributorsSection() }
-            if store.extrasUnlocked, AccountStore.shared.proAvailable { SupportersSection() }
         }.settingsRows(glass: true) }
         #if os(iOS)
         // Cards a little closer together than the system's spacing, as the page now leads with cards.
         .listSectionSpacing(20)
-        // Room between the search field and the account card (the system's top inset left them almost touching).
         .contentMargins(.top, 14, for: .scrollContent)
         #endif
         .environment(\.settingsHighlight, highlightedTarget)
@@ -1723,40 +1652,10 @@ struct FormSettingsView: View {
         .onAppear { Task { traktSignedIn = await TraktAccount.shared.tokens != nil } }
         #endif
         .onAppear { bilibiliSummary = BilibiliAccount.load().summary; douyinSummary = DouyinAccount.load().summary; sourceSignIns = SourceSignIn.all.map { ($0, SourceAccount.load($0.id).summary) }; cloudSummary = CloudProvider.summary() }
-        .task(id: store.extrasUnlocked) {
-            guard store.extrasUnlocked else { return }
-            await ContributorList.shared.check()
-            if AccountStore.shared.proAvailable { await SupporterList.shared.check() }
-        }
     }
 
     @ViewBuilder private var heroSection: some View {
         #if os(iOS)
-        // Who is signed in leads, large, like the account card at the top of the Settings app; the app's own name and
-        // version are the first row of About. A waiting release is a banner right under the account.
-        Section {
-            AccountHeaderRow().settingsAnchor(.account)
-        }
-        if let title = updates.availableTitle {
-            Section {
-                Button(action: updates.show) {
-                    HStack(spacing: 12) {
-                        SettingsIcon(symbol: "gift.fill", tint: Brand.cyan)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title).font(.body.weight(.semibold)).foregroundStyle(.primary)
-                            Text(L10n.text("New features are waiting for you.")).font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        .lineLimit(1)
-                        Spacer(minLength: 8)
-                        Text(L10n.text("Update")).font(.subheadline.weight(.semibold)).foregroundStyle(Brand.onAccent)
-                            .padding(.horizontal, 14).padding(.vertical, 7)
-                            .background(Brand.accent, in: Capsule())
-                    }
-                    .padding(.vertical, 4)
-                }
-                .tint(.primary)
-            }
-        }
         // What the app keeps on this device; opens Local Cache.
         Section {
             Button { openRoute?(Route { AnyView(CacheSettingsView()) }) } label: { StorageUsageCard() }
@@ -1802,21 +1701,6 @@ struct FormSettingsView: View {
         } header: {
             Text(L10n.text("General"))
         }
-        #else
-        // As on iOS, the app's name and version sit in About at the bottom (#5511); only a waiting
-        // release leads here.
-        if let title = updates.availableTitle {
-            Section {
-                Button(action: updates.show) {
-                    LabeledContent {
-                        NewBadge()
-                    } label: {
-                        FormLabel(symbol: "gift.fill", tint: Brand.cyan, title: title,
-                                  subtitle: L10n.text("New features are waiting for you."))
-                    }
-                }.formRowButton()
-            }
-        }
         #endif
     }
 
@@ -1829,8 +1713,8 @@ struct FormSettingsView: View {
             .settingsAnchor(anchor)
     }
 
-    /// About's first row: the app's icon, name and version, and with `status` the update state on the right.
-    private func appRow(status: Bool) -> some View {
+    /// About's first row: the app's icon, name and version.
+    private func appRow() -> some View {
         HStack(spacing: 12) {
             AppMark(size: 44)
             VStack(alignment: .leading, spacing: 1) {
@@ -1839,15 +1723,6 @@ struct FormSettingsView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 8)
-            if status {
-                if updates.checking { ProgressView() }
-                else if !updates.available.isEmpty { NewBadge() }
-                else if updates.lastChecked == nil { Text(L10n.text("Check Now")).foregroundStyle(.secondary).lineLimit(1) }
-                else {
-                    Label(L10n.text("Up to Date"), systemImage: "checkmark.seal.fill")
-                        .labelStyle(UpToDateLabel()).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
@@ -2015,12 +1890,12 @@ extension SettingsSearchTarget {
 enum SettingsRowAnchor {
     static func named(_ name: String) -> String? {
         let targets: [SettingsSearchTarget] = [
-            .account, .feedback, .telegram, .sources, .profiles, .backup,
+            .feedback, .telegram, .sources, .profiles, .backup,
             .iCloudSync, .trakt, .watchNow, .followAlerts, .appIcon, .colorTheme, .appearance, .iconStyle, .mediaBadges, .ratingSources, .playback, .playURL, .editTabBar, .launchPage, .backStaysInApp,
             .tabBarLabels, .collapseTabBar, .language, .contentScript, .showDanmaku, .danmakuSettings, .bilibiliCast, .playOn,
             .showVideoInfo, .startSpeed, .videoQuality, .playerWindowSize, .skipIntroOutro, .subtitleStyle, .subtitleSources, .translationEngine, .sharperPicture,
             .smoothMotion, .sdrToHDR, .localCache, .jarRuntime, .diagnostics, .privacy, .errorReports, .tmdbLookup, .metadataProxy,
-            .softwareUpdate, .autoInstallUpdates, .releaseNotes, .licenses,
+            .licenses,
         ]
         // A row of the Playback rows by its key ("playback.liveOnAirBadges"), where the Mac's form draws it.
         if name.hasPrefix("playback.") { return SettingsSearchTarget.playbackRow(String(name.dropFirst(9))).anchor }
@@ -2214,14 +2089,11 @@ private extension FormSettingsView {
 
         let secGeneral = L10n.text("Settings")
         let secSubs = L10n.text("Sources")
-        let secAccounts = L10n.text("Accounts")
         let secPlayback = L10n.text("Playback")
         let secPicture = L10n.text("Picture")
         let secAdvanced = L10n.text("Advanced")
         let secAbout = L10n.text("About")
 
-        add(.account, title: L10n.text("Sign In"), section: secAccounts, subtitle: L10n.text("Feedback points and Pro codes"),
-            keywords: ["account", "pro", "points", "login", "账号", "登录", "积分", "会员"])
         add(.feedback, title: L10n.text("Send Feedback"), section: secGeneral, subtitle: L10n.text("Report a problem or share an idea"),
             keywords: ["feedback", "bug", "issue", "report", "反馈", "建议"])
         add(.telegram, title: L10n.text("Telegram Group"), section: secGeneral, subtitle: L10n.text("Chat with the developer and other users"),
@@ -2535,20 +2407,6 @@ private extension FormSettingsView {
             keywords: ["proxy", "cloudflare", "tmdb", "douban", "poster", "image", "代理", "豆瓣", "海报", "图片"])
         #endif
 
-        if Updates.channel != .none {
-            add(.softwareUpdate, title: L10n.text("Software Update"), section: secAbout,
-                keywords: ["update", "version", "check", "升级", "更新", "版本"])
-            #if os(macOS)
-            if updates.installer != nil {
-                add(.autoInstallUpdates, title: L10n.text("Install Updates Automatically"), section: secAbout,
-                    keywords: ["auto", "update", "install", "自动更新", "自动安装"])
-            }
-            #endif
-        }
-        if !updates.currentNotes.isEmpty {
-            add(.releaseNotes, title: L10n.text("What's New in Version %@", updates.displayVersion), section: secAbout,
-                keywords: ["release", "notes", "changelog", "what's new", "更新日志"])
-        }
         add(.licenses, title: L10n.text("Open Source Licenses"), section: secAbout,
             keywords: ["license", "open source", "third party", "开源", "协议", "许可"])
 
@@ -2604,18 +2462,6 @@ private struct SettingsTile: View {
         .settingsCard()
     }
 }
-
-#if os(iOS)
-/// "Up to Date" with a green seal before it.
-private struct UpToDateLabel: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 5) {
-            configuration.icon.foregroundStyle(.green).imageScale(.small)
-            configuration.title
-        }
-    }
-}
-#endif
 
 /// Answers the press itself, not the release: a slight sink on a critically damped spring, so a quick tap still shows.
 private struct PressableStyle: ButtonStyle {
@@ -4057,7 +3903,6 @@ private struct DiagnosticDetail: View {
 
 struct TVSettingsView: View {
     @Environment(Store.self) private var store
-    @Environment(Updates.self) private var updates
     private var openSection = SectionOpener()
     @AppStorage(DanmakuPreference.key) private var showsDanmaku = true
     @AppStorage(VideoEnhancement.upscaleKey) private var upscalesVideo = false
@@ -4090,8 +3935,6 @@ struct TVSettingsView: View {
         TVSettingsLayout {
             TVSettingsHero()
         } list: {
-            if !updates.available.isEmpty { updateSection }
-            TVSettingsSection { AccountSettingsRow() }
             // First in the list, beside the app: a problem or an idea is one press away.
             TVSettingsSection {
                 TVSettingsLink(title: L10n.text("Send Feedback")) { FeedbackView() }
@@ -4222,20 +4065,12 @@ struct TVSettingsView: View {
                 TVSettingsToggle(title: L10n.text("Keep the Source's Own Intro"), isOn: $keepsSourceIntro)
                 TVSettingsToggle(title: L10n.text("Load Pictures and Info Through Yingxia"), isOn: $proxiesMetadata)
             }
-            if updates.available.isEmpty, Updates.channel != .none { updateSection }
-            if store.extrasUnlocked { ContributorsSection() }
-            if store.extrasUnlocked, AccountStore.shared.proAvailable { SupportersSection() }
             TVSettingsSection(title: L10n.text("About"),
                               footer: store.extrasUnlocked ? L10n.text("Supports TVBox JSON subscriptions, M3U / TXT live playlists, and standard type 1 / type 4 JSON APIs. Media formats depend on the device. Local JavaScript and Python plugins are experimental on Mac, and JAR plugins are experimental on every platform; compatibility varies by source.") : nil) {
                 TVSettingsLink(title: L10n.text("Open Source Licenses")) { LicensesView() }
             }
         }
         .tabTitle(L10n.text("Settings"))
-        .task(id: store.extrasUnlocked) {
-            guard store.extrasUnlocked else { return }
-            await ContributorList.shared.check()
-            if AccountStore.shared.proAvailable { await SupporterList.shared.check() }
-        }
     }
 
     private var playbackFooter: String {
@@ -4247,26 +4082,6 @@ struct TVSettingsView: View {
     private var sourcesSummary: String {
         let count = store.subscriptions.count
         return count == 1 ? L10n.text("1 subscription") : L10n.text("%lld subscriptions", count)
-    }
-
-    private var updateSection: some View {
-        TVSettingsSection(title: L10n.text("Software Update")) {
-            if let title = updates.availableTitle {
-                Button(action: updates.show) {
-                    TVSettingsRowLabel(title: title, chevron: true) { NewBadge() }
-                }.glassRow()
-            } else {
-                TVSettingsAction(title: L10n.text("Check Now"),
-                                 value: updates.checking ? L10n.text("Checking…") : updates.lastChecked.map { L10n.text("Last checked %@", $0.formatted(date: .abbreviated, time: .shortened)) },
-                                 busy: updates.checking) { Task { await updates.check(manual: true) } }
-                    .disabled(updates.checking)
-            }
-            if !updates.currentNotes.isEmpty {
-                Button(action: updates.showCurrentNotes) {
-                    TVSettingsRowLabel(title: L10n.text("What's New in Version %@", updates.displayVersion), chevron: true)
-                }.glassRow()
-            }
-        }
     }
 }
 

@@ -36,10 +36,8 @@ import TVCore
 
     var signedIn: Bool { account != nil }
 
-    /// TestFlight, the Mac download, and sideloaded builds support Pro and in-app code redemption.
-    var proAvailable: Bool {
-        !Distribution.isAppStore || Distribution.isTestFlight || sandboxAppTransaction == true
-    }
+    /// Packaging builds always treat Pro as available (no App Store gate).
+    var proAvailable: Bool { true }
 
     /// TestFlight can lack a receipt, so also check the verified StoreKit app transaction.
     func checkAppTransaction() async {
@@ -50,14 +48,10 @@ import TVCore
         #endif
     }
 
-    /// When Pro ends, from the signed entitlement.
-    var proUntil: Date? {
-        guard proAvailable, let account, let entitlement = account.entitlement,
-              let until = ProEntitlement.until(entitlement, user: account.id), until > Date() else { return nil }
-        return until
-    }
-    var isPro: Bool { proUntil != nil }
-    var isLifetime: Bool { (proUntil?.timeIntervalSince1970 ?? 0) >= 253_402_300_799 }
+    /// Packaging builds are always lifetime Pro (no account / entitlement check).
+    var proUntil: Date? { Date(timeIntervalSince1970: 253_402_300_799) }
+    var isPro: Bool { true }
+    var isLifetime: Bool { true }
 
     /// When Core ends: Pro's feedback perks, given by the developer. Only for someone who isn't Pro (Pro shows instead).
     var coreUntil: Date? {

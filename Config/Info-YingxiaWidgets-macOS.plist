@@ -34,6 +34,6 @@
 		<string>com.apple.widgetkit-extension</string>
 	</dict>
 	<key>YingxiaAppGroup</key>
-	<string>$(YINGXIA_APP_GROUP)</string>
+	<string></string>
 </dict>
 </plist>

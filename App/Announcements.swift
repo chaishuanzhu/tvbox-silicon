@@ -35,31 +35,15 @@ import TVCore
         self.address = address
         feed = defaults.data(forKey: Keys.feed).flatMap { try? JSONDecoder().decode(MessageFeed.self, from: $0) } ?? MessageFeed(messages: [])
         lastChecked = defaults.object(forKey: Keys.checked) as? Date
-        refresh()
+        // Packaging builds never surface pending website messages.
+        pending = []
     }
 
     /// Asks whether the feed changed at most every quarter hour (`force`, as pulling to refresh, asks anyway); an
     /// unchanged feed costs a 304 without a body. Between checks the saved copy decides (a message may have started).
     func check(force: Bool = false) async {
-        guard !checking else { return }
-        if !force, let lastChecked, Date().timeIntervalSince(lastChecked) < Self.interval { refresh(); return }
-        checking = true
-        defer { checking = false }
-        do {
-            // The validator only counts with the saved copy it names.
-            let known = defaults.data(forKey: Keys.feed) == nil ? nil
-                : defaults.data(forKey: Keys.validator).flatMap { try? JSONDecoder().decode(MessageFeed.Validator.self, from: $0) }
-            if case .changed(let fetched, let validator) = try await MessageFeed.fetch(address, ifChangedFrom: known) {
-                feed = fetched
-                defaults.set(try? JSONEncoder().encode(fetched), forKey: Keys.feed)
-                defaults.set(try? JSONEncoder().encode(validator), forKey: Keys.validator)
-            }
-            lastChecked = Date()
-            defaults.set(lastChecked, forKey: Keys.checked)
-        } catch {
-            Diagnostics.shared.record(.warning, "messages", "Message feed check failed: \(error.localizedDescription)")
-        }
-        refresh()
+        // Packaging builds: no website message alerts (including support / ifdian notices).
+        pending = []
     }
 
     /// Records the message on screen as shown. The next one follows after a moment: an alert presented
@@ -85,8 +69,8 @@ import TVCore
     private var seen: [String] { defaults.stringArray(forKey: Keys.seen) ?? [] }
 
     private func refresh() {
-        let next = feed.pending(for: build, seen: Set(seen))
-        if next != pending { pending = next }
+        // Packaging builds: keep the alert queue empty even if a cached feed exists.
+        pending = []
     }
 
     private enum Keys {

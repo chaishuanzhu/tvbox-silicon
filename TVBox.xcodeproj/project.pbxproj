@@ -1811,27 +1811,27 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					26FF6B769E63EF859A57E600 = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = 8PHCHYD8X3;
 						ProvisioningStyle = Automatic;
 					};
 					30A036AA0B7CC9BDB73B6532 = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = 8PHCHYD8X3;
 						ProvisioningStyle = Automatic;
 					};
 					6329C5C5F90A7209CE803328 = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = 8PHCHYD8X3;
 						ProvisioningStyle = Automatic;
 					};
 					847882D62416AEA2E0DC8A93 = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = 8PHCHYD8X3;
 						ProvisioningStyle = Automatic;
 					};
 					CED02959DB7BDD9F9DA7CFDA = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = 8PHCHYD8X3;
 						ProvisioningStyle = Automatic;
 					};
 					ED651BAC28903A6823382E23 = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = 8PHCHYD8X3;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -3071,8 +3071,8 @@
 				PRODUCT_NAME = YingxiaWidgets;
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_GROUP = "";
+				YINGXIA_APP_ID = com.chaisz.tvbox.macos;
 			};
 			name = Debug;
 		};
@@ -3115,7 +3115,7 @@
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 89;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = "";
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -3166,8 +3166,8 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID)";
 				SDKROOT = macosx;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_GROUP = "";
+				YINGXIA_APP_ID = com.chaisz.tvbox.macos;
 			};
 			name = Release;
 		};
@@ -3194,7 +3194,7 @@
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				YINGXIA_ALTERNATE_ICONS = "AppIcon-MediaPocketGray AppIcon-MediaLayers AppIcon-PlayTriangle AppIcon-SealMusic AppIcon-ShibaManga AppIcon-CatCinema AppIcon-AnimalTrio AppIcon-Panda AppIcon-Arc AppIcon-Classic AppIcon-Aurora AppIcon-Porcelain AppIcon-Obsidian AppIcon-Azure AppIcon-Daybreak AppIcon-Iris AppIcon-Lagoon AppIcon-RoseQuartz AppIcon-Citrus AppIcon-Cosmic AppIcon-BlackGold AppIcon-Pink";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
+				YINGXIA_APP_GROUP = "";
 				YINGXIA_APP_ICON = AppIcon;
 				YINGXIA_APP_ID = com.chaisz.tvbox;
 			};
@@ -3216,8 +3216,8 @@
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.ios;
+				YINGXIA_APP_GROUP = "";
+				YINGXIA_APP_ID = com.chaisz.tvbox;
 			};
 			name = Release;
 		};
@@ -3232,7 +3232,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv.shelf;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chaisz.tvbox.tv.shelf;
 				SDKROOT = appletvos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3256,8 +3256,8 @@
 				PRODUCT_NAME = YingxiaWidgets;
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_GROUP = "";
+				YINGXIA_APP_ID = com.chaisz.tvbox.macos;
 			};
 			name = Release;
 		};
@@ -3277,7 +3277,7 @@
 					"@executable_path/Frameworks",
 				);
 				OTHER_LDFLAGS = "$(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics";
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chaisz.tvbox.tv;
 				SDKROOT = appletvos;
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3295,7 +3295,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv.shelf;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chaisz.tvbox.tv.shelf;
 				SDKROOT = appletvos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3325,7 +3325,7 @@
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				YINGXIA_ALTERNATE_ICONS = "AppIcon-MediaPocketGray AppIcon-MediaLayers AppIcon-PlayTriangle AppIcon-SealMusic AppIcon-ShibaManga AppIcon-CatCinema AppIcon-AnimalTrio AppIcon-Panda AppIcon-Arc AppIcon-Classic AppIcon-Aurora AppIcon-Porcelain AppIcon-Obsidian AppIcon-Azure AppIcon-Daybreak AppIcon-Iris AppIcon-Lagoon AppIcon-RoseQuartz AppIcon-Citrus AppIcon-Cosmic AppIcon-BlackGold AppIcon-Pink";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
+				YINGXIA_APP_GROUP = "";
 				YINGXIA_APP_ICON = AppIcon;
 				YINGXIA_APP_ID = com.chaisz.tvbox;
 			};
@@ -3347,7 +3347,7 @@
 					"@executable_path/Frameworks",
 				);
 				OTHER_LDFLAGS = "$(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics";
-				PRODUCT_BUNDLE_IDENTIFIER = com.jo32.yingxia.tv;
+				PRODUCT_BUNDLE_IDENTIFIER = com.chaisz.tvbox.tv;
 				SDKROOT = appletvos;
 				STRIP_STYLE = "non-global";
 				TARGETED_DEVICE_FAMILY = 3;
@@ -3393,7 +3393,7 @@
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 89;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = "";
+				DEVELOPMENT_TEAM = 8PHCHYD8X3;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -3440,8 +3440,8 @@
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				YINGXIA_APP_GROUP = "group.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.ios;
+				YINGXIA_APP_GROUP = "";
+				YINGXIA_APP_ID = com.chaisz.tvbox;
 			};
 			name = Debug;
 		};
@@ -3458,8 +3458,8 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(YINGXIA_APP_ID)";
 				SDKROOT = macosx;
-				YINGXIA_APP_GROUP = "WWNM49L69R.$(YINGXIA_APP_ID)";
-				YINGXIA_APP_ID = com.jo32.yingxia.macos;
+				YINGXIA_APP_GROUP = "";
+				YINGXIA_APP_ID = com.chaisz.tvbox.macos;
 			};
 			name = Debug;
 		};
