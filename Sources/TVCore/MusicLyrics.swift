@@ -106,15 +106,25 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
             return text.isEmpty || isPlaceholderOnly(text) ? nil
                 : MusicLyrics(lines: text.map { MusicLyricLine(time: 0, text: $0) }, synced: false, platform: platform)
         }
-        var result = timed.map { MusicLyricLine(time: max(0, $0.time - offset), text: $0.text) }
-            .enumerated().sorted { $0.element.time == $1.element.time ? $0.offset < $1.offset : $0.element.time < $1.element.time }.map(\.element)
+        // The raw stamps ride along: translation matching compares them as written, and a line stamped before
+        // the offset clamps to 0, so its raw stamp can't be recovered from the result time afterwards.
+        typealias Entry = (raw: Double, order: Int, line: MusicLyricLine)
+        let entries: [Entry] = timed.enumerated()
+            .map { item -> Entry in
+                (raw: item.element.time, order: item.offset, line: MusicLyricLine(time: max(0, item.element.time - offset), text: item.element.text))
+            }
+            .sorted { a, b in a.line.time == b.line.time ? a.order < b.order : a.line.time < b.line.time }
+        var result: [MusicLyricLine] = entries.map { $0.line }
         guard result.contains(where: { !$0.text.isEmpty }), !isPlaceholderOnly(result.map(\.text)) else { return nil }
         if let translation {
-            let (translated, _, translatedOffset) = lines(of: translation)
-            let usable = translated.filter { !$0.text.isEmpty && $0.text != "//" }.map { (time: max(0, $0.time - translatedOffset), text: $0.text) }
+            let (translated, _, _) = lines(of: translation)
+            // Translations are stamped like the original file, before its offset, so their stamps compare
+            // against the original stamps as written. Applying the translation's own [offset:] here as well
+            // shifted every stamp a second time: with the same offset on both files, nothing within the
+            // 0.35 s window matched once the offset passed it, and the translation silently vanished.
+            let usable = translated.filter { !$0.text.isEmpty && $0.text != "//" }
             for index in result.indices where !result[index].text.isEmpty {
-                // Translations are stamped like the original file, before its offset.
-                let time = result[index].time + offset
+                let time = entries[index].raw
                 if let match = usable.min(by: { abs($0.time - time) < abs($1.time - time) }), abs(match.time - time) < 0.35,
                    match.text != result[index].text {
                     result[index].translation = match.text
@@ -167,7 +177,9 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
             let line = raw.trimmingCharacters(in: .whitespaces)
             let range = NSRange(line.startIndex..., in: line)
             if let match = tag.firstMatch(in: line, range: range), let name = Range(match.range(at: 1), in: line), let value = Range(match.range(at: 2), in: line) {
-                if line[name].lowercased() == "offset", let milliseconds = Double(line[value].trimmingCharacters(in: .whitespaces)) { offset = milliseconds / 1000 }
+                // An offset no lyric sheet means (`inf`, `nan`, hours) would move every line off the song.
+                if line[name].lowercased() == "offset", let milliseconds = Double(line[value].trimmingCharacters(in: .whitespaces)),
+                   milliseconds.isFinite { offset = min(max(milliseconds / 1000, -120), 120) }
                 continue
             }
             var times: [Double] = [], end = line.startIndex
@@ -228,8 +240,11 @@ extension MusicLyrics {
                 result.lines[index].text = text
                 guard var words = lines[index].words else { continue }
                 // Convert the whole phrase first (头发 → 頭髮), then retain its syllable boundaries.
-                // A transform that changes the character count falls back to the readable whole line.
-                guard words.map(\.text).joined() == lines[index].text, text.count == lines[index].text.count else {
+                // A transform that changes the character count falls back to the readable whole line, and so do
+                // words that merge where they join ("\r" + "\n", a word starting with a combining mark): their
+                // counts add up to more than the line's, and cutting by them would run past its end.
+                guard words.map(\.text).joined() == lines[index].text, text.count == lines[index].text.count,
+                      words.reduce(0, { $0 + $1.text.count }) == text.count else {
                     result.lines[index].words = nil
                     continue
                 }
@@ -329,6 +344,17 @@ extension NeteaseMusicCatalog: MusicLyricsSource {
     }
 }
 
+extension MusicTrack {
+    /// A spider may list only the title and artist. Use the stream length to identify the recording (#6744).
+    public func forLyrics(playbackDuration: Double?) -> MusicTrack {
+        guard ids[.spider] != nil, duration == nil, let playbackDuration,
+              playbackDuration.isFinite, playbackDuration > 0 else { return self }
+        var copy = self
+        copy.duration = playbackDuration
+        return copy
+    }
+}
+
 /// Finds a track's lyrics: optional community TTML first, then the catalog whose recording is playing,
 /// and finally the other catalog that lists the same recording.
 public struct MusicLyricsLoader: Sendable {
@@ -353,43 +379,47 @@ public struct MusicLyricsLoader: Sendable {
     }
 
     /// With a callback, catalog lyrics are reported while online TTML loads. The callback runs at most once,
-    /// before the final online result, and is not called if online lyrics finish first.
+    /// before the final online result, and is not called if timed online lyrics finish first. Untimed lyrics
+    /// from the listener's own server are only a fallback: they neither cancel the catalog load nor replace
+    /// what it finds, and are returned only when the catalogs have nothing.
     public func lyrics(for track: MusicTrack, playing platform: MusicPlatform?,
                        onCatalogLyrics: (@Sendable (MusicLyrics) async -> Void)? = nil) async -> MusicLyrics? {
         if let onCatalogLyrics {
             return await withTaskGroup(of: LoadResult.self, returning: MusicLyrics?.self) { group in
                 group.addTask { .online(await self.onlineLyrics(for: track, playing: platform)) }
                 group.addTask { .catalog(await self.catalogLyrics(for: track, playing: platform)) }
-                var baseline: MusicLyrics?
+                var baseline: MusicLyrics?, untimed: MusicLyrics?
                 for await result in group {
                     guard !Task.isCancelled else { group.cancelAll(); return nil }
                     switch result {
                     case .online(let found):
-                        if let found { group.cancelAll(); return found }
+                        if let found, found.synced { group.cancelAll(); return found }
+                        untimed = untimed ?? found
                     case .catalog(let found):
                         baseline = found
                         if let found { await onCatalogLyrics(found) }
                     }
                 }
-                return Task.isCancelled ? nil : baseline
+                return Task.isCancelled ? nil : baseline ?? untimed
             }
         }
-        if let found = await onlineLyrics(for: track, playing: platform) { return found }
+        let online = await onlineLyrics(for: track, playing: platform)
+        if let online, online.synced { return online }
         guard !Task.isCancelled else { return nil }
-        return await catalogLyrics(for: track, playing: platform)
+        return await catalogLyrics(for: track, playing: platform) ?? online
     }
 
     private enum LoadResult: Sendable { case online(MusicLyrics?), catalog(MusicLyrics?) }
 
     /// Separate from the catalog load so the player can show catalog lyrics while the optional TTML is fetched.
     /// Word-timed TTML wins; the listener's own lyrics server (#2026) is asked at the same time and comes next,
-    /// ahead of the catalogs' lyrics, which its timed lyrics replace once it answers. Untimed text from it never
-    /// replaces timed lyrics, so it is left out here.
+    /// ahead of the catalogs' lyrics, which its timed lyrics replace once it answers. Its untimed text is
+    /// returned as well, but only as a fallback: callers must not let it replace or cancel timed lyrics.
     public func onlineLyrics(for track: MusicTrack, playing platform: MusicPlatform?) async -> MusicLyrics? {
         guard let api else { return await online?.lyrics(for: track, playing: platform) }
         async let own = api.lyrics(for: track, playing: platform)
         if let ttml = await online?.lyrics(for: track, playing: platform) { return ttml }
-        return await own.flatMap { $0.synced ? $0 : nil }
+        return await own
     }
 
     public func catalogLyrics(for track: MusicTrack, playing platform: MusicPlatform?) async -> MusicLyrics? {

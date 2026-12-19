@@ -2,14 +2,16 @@ import Foundation
 
 /// HLS playlists that players built on FFmpeg or ExoPlayer open and AVPlayer refuses, made acceptable. Each case was
 /// tried against AVPlayer: text before `#EXTM3U` (a PHP notice) or no `#EXTM3U` at all fails with -1002 "unsupported
-/// URL"; a missing or too small `#EXT-X-TARGETDURATION`, or a variant without `BANDWIDTH`, with -12642; a malformed
+/// URL"; a missing or too small `#EXT-X-TARGETDURATION`, a variant without `BANDWIDTH`, or a media playlist using a tag
+/// newer than the `#EXT-X-VERSION` it declares (byte ranges under version 3, #7568), with -12642; a malformed
 /// `CODECS` list with -15517; a space or Chinese character in a segment's address goes out unencoded, and the server
 /// answers 400; two renditions of one group with the same name are a parse error. Only what is wrong changes: a
 /// well-formed playlist comes back as it was (`HLSProxy` serves the result).
 public enum HLSSanitizer {
     public struct Result: Equatable {
         public let text: String
-        /// What was repaired, for the log: `header`, `target-duration`, `bandwidth`, `codecs`, `media-names`, `uri-encoding`.
+        /// What was repaired, for the log: `header`, `target-duration`, `version`, `bandwidth`, `codecs`, `media-names`,
+        /// `uri-encoding`.
         public let fixes: [String]
     }
 
@@ -19,8 +21,12 @@ public enum HLSSanitizer {
         var bytes = data
         if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes = bytes.dropFirst(3) }
         let head = bytes.prefix(1024)
-        // A playlist is text: a NUL among its first bytes is a video or an image.
-        guard !head.isEmpty, !head.contains(0), head.range(of: Data("#EXT".utf8)) != nil else { return nil }
+        // A playlist is text: a NUL among its first bytes is a video or an image. The `#EXT`
+        // search reaches further than that first kilobyte — a script's notice before the playlist
+        // can run past it, and `sanitize` can only repair what this lets through — but stays
+        // bounded, so a segment's bytes are never scanned whole.
+        guard !head.isEmpty, !head.contains(0),
+              bytes.prefix(64 * 1024).range(of: Data("#EXT".utf8)) != nil else { return nil }
         let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         guard let text = String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: gb18030) else { return nil }
         return text.contains("#EXTM3U") || text.contains("#EXTINF") || text.contains("#EXT-X-STREAM-INF") ? text : nil
@@ -46,6 +52,9 @@ public enum HLSSanitizer {
 
         let master = lines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("#EXT-X-STREAM-INF") }
         var longest = 0.0, target: (index: Int, value: Int)?, segments = 0
+        // The protocol version the media playlist's tags need (RFC 8216 section 7), and whether it has EXT-X-MAP and
+        // EXT-X-I-FRAMES-ONLY, which together decide what EXT-X-MAP needs.
+        var needs = 1, map = false, framesOnly = false
         var renditions: [String: Set<String>] = [:]
         for index in lines.indices {
             let line = lines[index]
@@ -60,11 +69,29 @@ public enum HLSSanitizer {
             }
             var tag = line
             if value.hasPrefix("#EXTINF:") {
-                longest = max(longest, Double(value.dropFirst(8).prefix { $0 != "," }.trimmingCharacters(in: .whitespaces)) ?? 0)
+                let length = value.dropFirst(8).prefix { $0 != "," }
+                longest = max(longest, duration(length))
+                if Int(length.trimmingCharacters(in: .whitespaces)) == nil { needs = max(needs, 3) }
+            } else if value.hasPrefix("#EXT-X-BYTERANGE:") {
+                needs = max(needs, 4)
+            } else if value == "#EXT-X-I-FRAMES-ONLY" {
+                needs = max(needs, 4); framesOnly = true
+            } else if value.hasPrefix("#EXT-X-MAP:") {
+                needs = max(needs, 5); map = true
+            } else if value.hasPrefix("#EXT-X-KEY:") {
+                if attribute("IV", in: value) != nil { needs = max(needs, 2) }
+                if attribute("KEYFORMAT", in: value) != nil || attribute("KEYFORMATVERSIONS", in: value) != nil { needs = max(needs, 5) }
             } else if value.hasPrefix("#EXT-X-TARGETDURATION:") {
-                target = (index, Int(Double(value.dropFirst(22).trimmingCharacters(in: .whitespaces)) ?? 0))
+                target = (index, Int(duration(value.dropFirst(22))))
             } else if value.hasPrefix("#EXT-X-STREAM-INF:") {
-                if attribute("BANDWIDTH", in: tag) == nil {
+                if let bandwidth = attribute("BANDWIDTH", in: tag) {
+                    // Present but not a positive number is no bandwidth at all; replace it in place, unquoted,
+                    // rather than leaving AVPlayer the same -12642 a missing one earns.
+                    if (Int(bandwidth) ?? 0) <= 0, let range = attributeRange("BANDWIDTH", in: tag) {
+                        tag.replaceSubrange(range, with: String(estimatedBandwidth(tag)))
+                        fixed("bandwidth")
+                    }
+                } else {
                     tag = value.replacingOccurrences(of: "#EXT-X-STREAM-INF:", with: "#EXT-X-STREAM-INF:BANDWIDTH=\(estimatedBandwidth(tag)),")
                     fixed("bandwidth")
                 }
@@ -89,11 +116,23 @@ public enum HLSSanitizer {
         if !master, segments > 0 {
             let needed = max(1, Int(longest.rounded()))
             if let target, target.value < needed {
-                lines[target.index] = "#EXT-X-TARGETDURATION:\(Int(longest.rounded(.up)))"
+                lines[target.index] = "#EXT-X-TARGETDURATION:\(max(1, Int(longest.rounded(.up))))"
                 fixed("target-duration")
             } else if target == nil {
                 lines.insert("#EXT-X-TARGETDURATION:\(max(1, Int(longest.rounded(.up))))", at: 1)
                 fixed("target-duration")
+            }
+        }
+        // A media playlist declaring an older version than its tags need, or none (version 1), fails with -12642. Only
+        // raised, to what the tags need: AVPlayer was tried with byte ranges under 3 and none, EXT-X-MAP under 3 and 5,
+        // and a decimal EXTINF with an IV under 1.
+        if !master, segments > 0 {
+            if map, !framesOnly { needs = max(needs, 6) }
+            let index = lines.firstIndex { $0.trimmingCharacters(in: .whitespaces).hasPrefix("#EXT-X-VERSION:") }
+            let declared = index.flatMap { Int(lines[$0].trimmingCharacters(in: .whitespaces).dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 1
+            if declared < needs {
+                if let index { lines[index] = "#EXT-X-VERSION:\(needs)" } else { lines.insert("#EXT-X-VERSION:\(needs)", at: 1) }
+                fixed("version")
             }
         }
         if fixes.isEmpty { return Result(text: original, fixes: []) }
@@ -130,10 +169,20 @@ public enum HLSSanitizer {
         return !codecs.isEmpty && codecs.allSatisfy { $0.range(of: "^[A-Za-z0-9-]{4}(\\.[A-Za-z0-9.]+)?$", options: .regularExpression) != nil }
     }
 
+    /// A duration a playlist claims, in seconds: 0 for a value that isn't a finite number (`inf`, `nan`, text),
+    /// and never more than a day. Playlists come from servers nobody vetted; converting `1e30` or `inf` to `Int`
+    /// traps, so a malformed tag must not reach the conversions below as it was written.
+    private static func duration(_ text: Substring) -> Double {
+        guard let value = Double(text.trimmingCharacters(in: .whitespaces)), value.isFinite else { return 0 }
+        return min(max(value, 0), 86_400)
+    }
+
     /// A guess at a variant's bandwidth from its resolution: AVPlayer only needs one, to order the variants.
     private static func estimatedBandwidth(_ tag: String) -> Int {
-        guard let resolution = attribute("RESOLUTION", in: tag), let height = Int(resolution.split(separator: "x").last ?? "") else { return 2_000_000 }
-        return max(500_000, height * 4_000)
+        guard let resolution = attribute("RESOLUTION", in: tag), let height = Int(resolution.split(separator: "x").last ?? ""),
+              height > 0 else { return 2_000_000 }
+        // A height no picture has would overflow the multiplication; 8K is the tallest worth ordering by.
+        return max(500_000, min(height, 4_320) * 4_000)
     }
 
     /// An attribute's value in a tag's list, without its quotes.

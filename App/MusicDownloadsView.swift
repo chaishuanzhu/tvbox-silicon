@@ -144,27 +144,30 @@ struct MusicDownloadsView: View {
             #endif
             Text([MusicCount.songs(tracks.count), DownloadFormat.size(library.size)].joined(separator: " · "))
                 .font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                Group {
-                    Button { store.music.play(MusicQueue(tracks: tracks, start: 0, source: Self.title)) } label: {
-                        Label(L10n.text("Play"), systemImage: "play.fill")
-                    }
-                    .controlButton(prominent: true)
-                    Button { store.music.play(MusicQueue.shuffled(tracks, source: Self.title)) } label: {
-                        Label(L10n.text("Shuffle"), systemImage: "shuffle")
-                    }
-                    .controlButton()
-                }
-                .disabled(tracks.isEmpty)
-                // In plain sight rather than in the toolbar: it also clears songs still on their way.
-                if !library.items.isEmpty {
-                    Button { confirmsDeleteAll = true } label: { Label(L10n.text("Delete Cached Items"), systemImage: "trash").labelStyle(.iconOnly) }
+            MusicHeaderButtonRow { playTitled, shuffleTitled in
+                HStack(spacing: 10) {
+                    Group {
+                        Button { store.music.play(MusicQueue(tracks: tracks, start: 0, source: Self.title)) } label: {
+                            Label(L10n.text("Play"), systemImage: "play.fill")
+                        }
+                        .labelStyle(TitledLabelStyle(titled: playTitled))
+                        .controlButton(prominent: true)
+                        Button { store.music.play(MusicQueue.shuffled(tracks, source: Self.title)) } label: {
+                            Label(L10n.text("Shuffle"), systemImage: "shuffle")
+                        }
+                        .labelStyle(TitledLabelStyle(titled: shuffleTitled))
                         .controlButton()
-                        .help(L10n.text("Delete Cached Items"))
+                    }
+                    .disabled(tracks.isEmpty)
+                    // In plain sight rather than in the toolbar: it also clears songs still on their way.
+                    if !library.items.isEmpty {
+                        Button { confirmsDeleteAll = true } label: { Label(L10n.text("Delete Cached Items"), systemImage: "trash").labelStyle(.iconOnly) }
+                            .controlButton()
+                            .help(L10n.text("Delete Cached Items"))
+                    }
+                    if !tracks.isEmpty, !picker.active { MusicSelectButton(picker: picker).labelStyle(.iconOnly).controlButton().help(L10n.text("Select")) }
                 }
-                if !tracks.isEmpty, !picker.active { MusicSelectButton(picker: picker).labelStyle(.iconOnly).controlButton().help(L10n.text("Select")) }
             }
-            .fixedSize()
             .tvFocusSection()
         }
     }
@@ -501,10 +504,10 @@ struct MusicDownloadMenuItems: View {
             EmptyView()
         } else if !tracks.isEmpty, saved.count == tracks.count {
             Button(role: .destructive) { library.remove(saved.map(\.id)) } label: {
-                Label(L10n.text(saved.allSatisfy { $0.status == .completed } ? "Remove from Cache" : "Cancel Caching"), systemImage: "trash")
+                Label(L10n.text(saved.allSatisfy { $0.status == .completed } ? "Remove from Cache" : "Cancel Caching"), menuIcon: "trash")
             }
         } else {
-            Button { library.download(tracks) } label: { Label(L10n.text("Cache"), systemImage: "arrow.down.circle") }
+            Button { library.download(tracks) } label: { Label(L10n.text("Cache"), menuIcon: "arrow.down.circle") }
         }
     }
 }

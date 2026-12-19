@@ -22,7 +22,13 @@ struct QuitContext: Codable, Equatable, Sendable {
     var available: Int?
     var pressure: Int?
     var pressureLevel: String?
+    /// What held the footprint at the last 30-second sample or memory warning (`MemoryKinds`), e.g.
+    /// "untagged=610 malloc=402 gpu=230 images=88 other=40 urlcache=3": numbers only.
+    var kinds: String?
     var playback: Playback?
+    /// Which installed copy of the app saved it (`ErrorReports.install`): an update or a reinstall from Xcode ends a
+    /// launch on screen too, and the next launch is a new copy.
+    var install: String?
 
     /// Megabytes left at the last sample below which a launch counts as ended for memory.
     static let lowMemory = 64
@@ -42,11 +48,20 @@ struct QuitContext: Codable, Equatable, Sendable {
             memory += " pressure=\(level) \(context.saved - pressure)s before the last sample"
         }
         lines.append(memory)
+        if let kinds = context.kinds { lines.append("memory by kind (MB): " + kinds) }
         if let playback = context.playback {
             lines.append("playing: \(playback.live ? "live" : "vod") format=\(playback.format) source=\(playback.source) "
                 + "for=\((context.saved - playback.since) / 60)min danmaku=\(playback.danmaku ? "on" : "off") sharper=\(playback.sharper ? "on" : "off")")
         }
         lines.append("launched \((context.saved - context.started) / 60)min before the last sample (taken every 30s on screen)")
         return lines.joined(separator: "\n")
+    }
+
+    /// The launch was ended to put another copy of the app in its place: an update, or an install from Xcode or
+    /// `devicectl` while it was playing (12-17: two "quit unexpectedly during playback" reports on a test iPhone
+    /// were each a new Debug build installed over the one on screen). Not a crash, so not reported as one.
+    static func replaced(_ context: QuitContext?, install: String) -> Bool {
+        guard let saved = context?.install else { return false }
+        return saved != install
     }
 }

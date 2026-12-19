@@ -43,7 +43,14 @@ public struct SubtitleDocument: Sendable, Identifiable, Equatable {
         }
         guard !cues.isEmpty else { throw SubtitleLoadError.empty }
         self.id = id; self.name = name; self.data = data; self.encoding = encoding; self.format = format
-        self.language = language.isEmpty ? SubtitleMatch.language(name) : language
+        let named = language.isEmpty ? SubtitleMatch.language(name) : language
+        // Chinese, or nothing said: the text tells Simplified from Traditional, which sources often leave out or get
+        // wrong (#6262).
+        if named.isEmpty || named.hasPrefix("zh"), let script = SubtitleLanguageGuess.script(inText: cues.prefix(400).map(\.text).joined()) {
+            self.language = script
+        } else {
+            self.language = named
+        }
         self.cues = cues
         var latest = Int64.min
         reach = cues.map { latest = max(latest, $0.end); return latest }
@@ -121,7 +128,7 @@ public enum SubtitleLoadError: Error, Equatable, LocalizedError {
 }
 
 /// The text encodings a subtitle file can be read with. `automatic` goes by the byte order mark, then UTF-8, then
-/// Shift-JIS when the text reads as Japanese, then GB 18030 and Big5.
+/// Shift-JIS when the text reads as Japanese, then GB 18030 or Big5, whichever reads as Chinese.
 public enum SubtitleEncoding: String, Sendable, CaseIterable, Identifiable, Codable {
     case automatic, utf8, gb18030, big5, shiftJIS, utf16LE, utf16BE
     public var id: String { rawValue }
@@ -161,10 +168,12 @@ public struct SubtitleTiming: Codable, Equatable, Sendable {
     public var delay: Double = 0
     public var scale: Double = 1
     public static let delays: ClosedRange<Double> = -30...30
-    public static let step: Double = 0.5
+    /// A tenth of a second: half-second steps overshot often enough that one tap was too little and two too much (#6303).
+    public static let step: Double = 0.1
 
     public init(delay: Double = 0, scale: Double = 1) {
-        self.delay = min(max(delay.isFinite ? delay : 0, Self.delays.lowerBound), Self.delays.upperBound)
+        // To the millisecond, so tenth-of-a-second steps (#6303) come back to exactly 0 (`isIdentity`).
+        self.delay = min(max(delay.isFinite ? (delay * 1000).rounded() / 1000 : 0, Self.delays.lowerBound), Self.delays.upperBound)
         self.scale = scale.isFinite && scale > 0.5 && scale < 2 ? scale : 1
     }
 

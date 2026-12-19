@@ -10,6 +10,8 @@ struct MusicNowPlayingLyrics: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var fontScale: CGFloat { MusicLyricsLook.shared.scale }
     @State private var scrolled: Int?
+    /// The panel's height, for the room under the last line (below).
+    @State private var panelHeight: CGFloat = 0
     var showsTranslation = true
     #if os(macOS)
     // A window's worth of room: larger lines.
@@ -28,7 +30,7 @@ struct MusicNowPlayingLyrics: View {
             let activeIndices = music.currentLyricIndices
             let primaryAgent = MusicLyricAlignment.primaryAgent(in: lyrics)
             ScrollView(showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: spacing * MusicLyricsLook.shared.lineSpacing) {
+                LazyVStack(alignment: .leading, spacing: spacing * max(1, fontScale) * MusicLyricsLook.shared.lineSpacing) {
                     ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { index, line in
                         let faded = lyrics.synced && !activeIndices.contains(index)
                         let wordTimed = lyrics.synced && line.words?.isEmpty == false
@@ -36,7 +38,7 @@ struct MusicNowPlayingLyrics: View {
                         MusicLyricRow(line: line, fontSize: size, auxiliarySize: translationSize, active: !faded,
                                       synced: lyrics.synced, color: .white, music: music,
                                       alignment: alignment, showsTranslation: showsTranslation,
-                                      translationOpacity: (1, 0.32))
+                                      translationOpacity: (1, 0.32), followsPlayer: true)
                         .scaleEffect(wordTimed && faded && !reduceMotion ? 0.97 : 1, anchor: alignment.anchor)
                         .animation(reduceMotion ? nil : (wordTimed ? .spring(response: 0.55, dampingFraction: 0.86) : .easeOut(duration: 0.3)), value: faded)
                         .contentShape(.rect)
@@ -49,6 +51,11 @@ struct MusicNowPlayingLyrics: View {
                 .padding(.vertical, 28)
             }
             .scrollPosition(id: $scrolled, anchor: UnitPoint(x: 0.5, y: 0.3))
+            // Room under the last line, so it (and its translation under it) can scroll up to the
+            // anchor instead of stopping at the panel's foot, cut by the fade (#6581). At a large
+            // text size the fixed 28 pt left the last lines unreachable there (#6737).
+            .contentMargins(.bottom, panelHeight * 0.7, for: .scrollContent)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
             // The lines fade in and out at the panel's edges instead of being cut.
             .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.07),
                                          .init(color: .black, location: 0.9), .init(color: .clear, location: 1)],
@@ -156,7 +163,7 @@ private func list(_ rows: [(offset: Int, element: MusicTrack)], music: MusicPlay
                             Button(role: .destructive) {
                                 music.removeFromUpNext(at: index)
                             } label: {
-                                Label(L10n.text("Remove"), systemImage: "trash")
+                                Label(L10n.text("Remove"), menuIcon: "trash")
                             }
                         }
                     }

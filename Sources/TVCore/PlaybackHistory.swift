@@ -153,11 +153,33 @@ public struct PlaybackHistoryEntry: Identifiable, Codable, Hashable, Sendable {
     /// Marked as watched as a whole (#3833): finished, and out of Continue Watching until it is played again. Absent
     /// when false, so entries read and write as before.
     public var watched: Bool?
+    /// Episodes played to their end (or marked watched), as `episodeKey`s (#7547): the marks an episode list shows
+    /// come from this, never from guessing that everything before the episode watched last was watched — skipping
+    /// ahead left the skipped episodes marked. Absent when none, so entries read and write as before.
+    public var watchedEpisodes: [String]?
     public var id: String { context.id }
     public var completed: Bool { duration > 0 && position >= duration - 1 }
     public var isWatched: Bool { watched == true && completed }
     public var resumePosition: Double { completed ? 0 : position }
     public var progress: Double { duration > 0 ? min(1, max(0, position / duration)) : 0 }
+
+    /// An episode as `watchedEpisodes` keeps it: its line and name, which survive the list being reordered or the
+    /// source renumbering its ids, as `PlaybackHistoryContext.episode(in:)` matches.
+    public static func episodeKey(flag: String, name: String) -> String { flag + "\u{1F}" + name }
+    public static func episodeKey(_ episode: Episode) -> String { episodeKey(flag: episode.flag, name: episode.name) }
+    public var episodeKey: String { Self.episodeKey(flag: context.episodeFlag, name: context.episodeName) }
+
+    /// `watchedEpisodes` with this entry's own episode added once it is finished, and the previous entry's kept:
+    /// a title's one entry carries the whole set from episode to episode.
+    func carryingWatchedEpisodes(from previous: PlaybackHistoryEntry?) -> Self {
+        var keys = previous?.watchedEpisodes ?? []
+        // An entry saved before the set existed still proves its own episode, when that one was finished.
+        if let previous, previous.completed, !keys.contains(previous.episodeKey) { keys.append(previous.episodeKey) }
+        if completed, !keys.contains(episodeKey) { keys.append(episodeKey) }
+        var entry = self
+        entry.watchedEpisodes = keys.isEmpty ? nil : keys
+        return entry
+    }
 
     /// Where to start an episode again: the saved position when it is the episode this entry is about, so
     /// picking it from a list picks up where it stopped. Any other episode starts at 0, and so does an entry
@@ -203,14 +225,20 @@ public struct PlaybackHistoryEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+extension PlaybackHistoryContext {
+    /// The favorite this playback points at: the cloud file, or the whole video (matching the watch/detail page).
+    /// The player's Like and the history row's share it (#6428).
+    public func favoriteItem() -> FavoriteItem {
+        if sourceKey == CloudFiles.sourceKey {
+            return .cloud(FavoriteCloudFile(driveKey: episodeFlag, folderID: videoID, folderName: videoName, fileID: episodeID, fileName: episodeName, size: 0))
+        }
+        return .video(FavoriteVideo(origin: origin, sourceKey: sourceKey, sourceName: sourceName, videoID: videoID, videoName: videoName, poster: poster, posterHeaders: posterHeaders ?? [:], year: year))
+    }
+}
+
 extension PlaybackHistoryEntry {
     /// The favorite this row points at: the cloud file, or the whole video (matching the watch/detail page).
-    public func favoriteItem() -> FavoriteItem {
-        if context.sourceKey == CloudFiles.sourceKey {
-            return .cloud(FavoriteCloudFile(driveKey: context.episodeFlag, folderID: context.videoID, folderName: context.videoName, fileID: context.episodeID, fileName: context.episodeName, size: 0))
-        }
-        return .video(FavoriteVideo(origin: context.origin, sourceKey: context.sourceKey, sourceName: context.sourceName, videoID: context.videoID, videoName: context.videoName, poster: context.poster, posterHeaders: context.posterHeaders ?? [:], year: context.year))
-    }
+    public func favoriteItem() -> FavoriteItem { context.favoriteItem() }
 }
 
 /// Shared by the library and player, bounded and atomically persisted outside
@@ -271,7 +299,7 @@ extension PlaybackHistoryEntry {
         let previous = entries.first { $0.id == context.id }
         let changedAt = previous.map { max(now, $0.updatedAt.addingTimeInterval(0.001)) } ?? now
         let entry = PlaybackHistoryEntry(context: context, position: duration > 0 ? min(position, duration) : position,
-                                         duration: duration, updatedAt: changedAt)
+                                         duration: duration, updatedAt: changedAt).carryingWatchedEpisodes(from: previous)
         guard Self.valid(entry) else { return }
         if let old = previous, old.context == context,
            abs(old.position - entry.position) < 0.25, old.duration == duration { return }
@@ -309,6 +337,7 @@ extension PlaybackHistoryEntry {
             var moved = PlaybackHistoryEntry(context: entry.context.moved(to: new), position: entry.position,
                                              duration: entry.duration, updatedAt: entry.updatedAt)
             moved.watched = entry.watched
+            moved.watchedEpisodes = entry.watchedEpisodes
             return moved
         }.filter { seen.insert($0.id).inserted }
         persist(); onChange?()
@@ -327,6 +356,7 @@ extension PlaybackHistoryEntry {
         var entry = PlaybackHistoryEntry(context: context, position: length, duration: length,
                                          updatedAt: previous.map { max(now, $0.updatedAt.addingTimeInterval(0.001)) } ?? now)
         entry.watched = title ? true : nil
+        entry = entry.carryingWatchedEpisodes(from: previous)
         guard Self.valid(entry) else { return }
         insert(entry)
     }

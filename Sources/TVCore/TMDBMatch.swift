@@ -13,6 +13,13 @@ public enum TMDBMatch {
     public static let introKey = "tmdbKeepSourceIntro"
     public static var keepsSourceIntro: Bool { UserDefaults.standard.bool(forKey: introKey) }
     public static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+
+    /// Whether a line's episodes show as picture tiles (#6537): any episode TMDB lined up, with a picture to
+    /// show. No share of the line has to line up: drive lines name episodes by file, so often only some parse,
+    /// and requiring half took the pictures from the whole row while Discover's page showed them.
+    public static func showsEpisodeTiles(itemCount: Int, mappedCount: Int, hasPicture: Bool) -> Bool {
+        itemCount > 1 && mappedCount > 0 && hasPicture
+    }
     static let endpoint = URL(string: "https://yingxia-tmdb.getmegaportal.com/v1/")!
 
     /// Debug builds can point at a local Worker: `-qaTMDB http://127.0.0.1:8787/v1/`.
@@ -286,7 +293,7 @@ public enum TMDBMatch {
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "content-type")
         urlRequest.httpBody = try JSONEncoder().encode(request)
-        let (bytes, response) = try await session.bytes(for: urlRequest)
+        let (bytes, response) = try await session.httpBytes(for: urlRequest)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else { throw Failure(code: "http", message: "HTTP \(status)") }
         progress(.starting)
@@ -409,11 +416,13 @@ extension TMDBMatch {
     public static func episodeNumber(_ name: String) -> Int? {
         let text = withoutSizeTag(name)
         if let stated = stated(in: text) { return stated.value }
-        for match in text.matches(of: /\d+(?:\.\d+)?/) {
+        for match in text.matches(of: digitRun) {
             let digits = text[match.range]
             guard !digits.contains("."), let value = wholeNumber(digits) else { continue }
             let after = text[match.range.upperBound...].first.map { String($0).lowercased() } ?? ""
             if after == "p" || after == "k" { continue }
+            // A size is no episode: a drive file's "[40G]" put a large 40 on its tile.
+            if after == "g" || after == "m" || after == "t" { continue }
             // An extension, codec or frame rate is no episode: an episode tile showed "4K.mp4" as 04 and
             // "4KHQHDR60FPS" as 60 (#4096).
             if let before = text[..<match.range.lowerBound].last, before.isASCII, before.isLetter { continue }
@@ -439,11 +448,17 @@ extension TMDBMatch {
     /// The number after S01E, EP, E or 第, when the name has that mark; `value` is nil when what follows is no
     /// episode (第20251220期).
     private static func stated(in text: Substring) -> Stated? {
-        if let match = text.firstMatch(of: /[Ss]\d{1,2}\s*[Ee][Pp]?\s*(\d+)/) { return Stated(value: wholeNumber(match.1)) }
-        if let match = text.firstMatch(of: /(?:第|[Ee][Pp]?\s*)(\d+)/) { return Stated(value: wholeNumber(match.1)) }
+        if let match = text.firstMatch(of: seasonEpisode) { return Stated(value: wholeNumber(match.1)) }
+        if let match = text.firstMatch(of: episodeMark) { return Stated(value: wholeNumber(match.1)) }
         return nil
     }
     private struct Stated { let value: Int? }
+
+    // Built once: a regex literal is parsed and compiled again each time it runs, and a title page numbers every one of
+    // its episodes as it draws (3 s on the main thread for an iPad 6th gen on 1.7.7 (92), hang bc2947d7b767).
+    nonisolated(unsafe) private static let seasonEpisode = /[Ss]\d{1,2}\s*[Ee][Pp]?\s*(\d+)/
+    nonisolated(unsafe) private static let episodeMark = /(?:第|[Ee][Pp]?\s*)(\d+)/
+    nonisolated(unsafe) private static let digitRun = /\d+(?:\.\d+)?/
 
     /// Only whole runs of one to four digits: a date (20251220期) or a size (1.18) is not an episode.
     private static func wholeNumber(_ digits: Substring) -> Int? { digits.count <= 4 ? Int(digits) : nil }

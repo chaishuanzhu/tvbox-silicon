@@ -98,13 +98,15 @@ actor BaiduFiles {
                 throw CloudFilesError.signInRequired(drive)
             } catch {
                 Diagnostics.shared.record(.info, "files", "baidu SVIP original failed, trying the HLS copy: \(error.localizedDescription)")
-                return CloudStreams.registerPlaylist(try await playlist(path), headers: headers)
+                return CloudStreams.markCopy(CloudStreams.registerPlaylist(try await playlist(path), headers: headers),
+                                             CloudStreams.DriveCopy(drive: self.name, refused: true))
             }
         }
         if CloudFile.kind(of: name) == .video {
             do {
                 let copy = try await playlist(path)
-                return CloudStreams.registerPlaylist(copy, headers: headers)
+                return CloudStreams.markCopy(CloudStreams.registerPlaylist(copy, headers: headers),
+                                             CloudStreams.DriveCopy(drive: self.name, refused: false))
             } catch let error as CloudFilesError {
                 throw error
             } catch {
@@ -321,6 +323,9 @@ actor BaiduFiles {
     struct SharedVideo {
         let fsID: String
         let name: String
+        /// The shared file's size in bytes, 0 when the listing doesn't say. A saved copy is only
+        /// reused when its size matches: two different films often share a name ("01.mp4").
+        var size: Int64 = 0
     }
 
     /// Opens a `pan.baidu.com/s/…` share link and saves its first playable video into the signed-in
@@ -362,7 +367,8 @@ actor BaiduFiles {
         // Transfers land in a fixed folder; reuse a copy saved from an earlier tap.
         let destination = "/我的资源"
         let target = "\(destination)/\(video.name)"
-        if let existing = try? await list(destination), existing.contains(where: { !$0.isFolder && $0.name == video.name }) {
+        if let existing = try? await list(destination), video.size > 0,
+           existing.contains(where: { !$0.isFolder && $0.name == video.name && $0.size == video.size }) {
             Diagnostics.shared.record(.info, "files", "baidu share: reusing the saved copy")
             return (target, video.name)
         }
@@ -430,7 +436,7 @@ actor BaiduFiles {
         return items.compactMap { item in
             guard Self.number(item["isdir"]) != 1, Self.number(item["category"]) == 1,
                   let name = item["server_filename"] as? String, let fsID = Self.number(item["fs_id"]) else { return nil }
-            return SharedVideo(fsID: String(fsID), name: name)
+            return SharedVideo(fsID: String(fsID), name: name, size: Self.number(item["size"]) ?? 0)
         }
     }
 
@@ -488,7 +494,7 @@ actor BaiduFiles {
         return array.compactMap { item in
             guard number(item["isdir"]) != 1, number(item["category"]) == 1,
                   let name = item["server_filename"] as? String, let fsID = number(item["fs_id"]) else { return nil }
-            return SharedVideo(fsID: String(fsID), name: name)
+            return SharedVideo(fsID: String(fsID), name: name, size: number(item["size"]) ?? 0)
         }
     }
 

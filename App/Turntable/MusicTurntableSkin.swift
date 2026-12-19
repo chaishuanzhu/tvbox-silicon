@@ -249,6 +249,12 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     @AppStorage("musicShowsTranslation") private var showsTranslation = true
     @StoredSetting(TurntableDeck.key) private var deck = TurntableDeck.standard
 
+    /// The scene and its clocks run only while this skin is the one showing. Switching skins cross-fades the old
+    /// one out with the player still presented, so `presentsPlayer` alone left the turntable's SceneKit stage and
+    /// 60 fps clocks running through the fade; a clock still running can keep a removal transition from ever
+    /// finishing, leaving the hidden skin over the window eating clicks (#5847, as Glass did before 569e5066).
+    private var live: Bool { store.music.presentsPlayer && MusicSkinAccess.shared.showing == .turntable }
+
     var body: some View {
         let music = store.music
         GeometryReader { proxy in
@@ -264,7 +270,7 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
             let screen = CGSize(width: size.width + insets.leading + insets.trailing, height: size.height + insets.top + insets.bottom)
             ZStack {
                 if let stage = director.stage {
-                    TurntableSceneView(director: director, stage: stage, active: music.presentsPlayer, pace: director.pace, browsing: director.browsing,
+                    TurntableSceneView(director: director, stage: stage, active: live, pace: director.pace, browsing: director.browsing,
                                        recordsPerPoint: 1 / max(40, size.height * (wide ? 0.11 : 0.08)),
                                        scroll: { director.scroll(by: $0) },
                                        endScroll: { director.endScroll(velocity: $0) },
@@ -280,9 +286,7 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
                 if director.lyrics { lyricsPanel(size: size, wide: wide) }
                 controls(music, wide: wide)
             }
-            .onChange(of: TurntableSync(music: music, size: screen, top: topInset, bottom: bottomInset, browsing: director.browsing, lyrics: director.lyrics, deck: director.stage?.kind), initial: true) { _, _ in
-                director.sync(music, size: screen, top: topInset, bottom: bottomInset)
-            }
+            .background { TurntableStageSync(director: director, size: screen, top: topInset, bottom: bottomInset) }
         }
         .foregroundStyle(.white)
         .tint(.white)
@@ -312,7 +316,7 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     private var backdrop: some View {
         ZStack {
             Color(white: 0.04)
-            TurntableDots(tint: tint, playing: store.music.isPlaying && store.music.presentsPlayer)
+            TurntableDots(tint: tint, playing: store.music.isPlaying && live)
             RadialGradient(colors: [tint.opacity(0.55), tint.opacity(0.16), .clear], center: UnitPoint(x: 0.62, y: 0.32),
                            startRadius: 0, endRadius: 900)
             LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
@@ -328,7 +332,7 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
         let index = director.focused
         if let track = director.record(index), let stage = director.stage {
             // Read every frame from the scene, so it slides and fades with the shelf.
-            TimelineView(.animation(minimumInterval: 1 / 60, paused: !store.music.presentsPlayer || director.pace != .moving)) { _ in
+            TimelineView(.animation(minimumInterval: 1 / 60, paused: !live || director.pace != .moving)) { _ in
                 let place = stage.captionPoint()
                 let width = min(screen.width * 0.4, max(120, place.width * screen.width))
                 let playing = index == store.music.queue?.index
@@ -488,8 +492,11 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     private func macPanel(_ music: MusicPlaybackSession) -> some View {
         HStack(spacing: 22) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(music.track?.title ?? "").font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                Text(MusicSkinParts.byline(music.track)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                MusicTrackLink(.album, track: music.track) {
+                    Text(music.track?.title ?? "").font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                }
+                MusicBylineLinks(track: music.track)
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .frame(width: 190, alignment: .leading)
             transport(music, size: 17, play: 46)
@@ -534,8 +541,11 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     private func phoneBar(_ music: MusicPlaybackSession) -> some View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(music.track?.title ?? "").font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                Text(MusicSkinParts.byline(music.track)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                MusicTrackLink(.album, track: music.track) {
+                    Text(music.track?.title ?? "").font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                }
+                MusicBylineLinks(track: music.track)
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .frame(width: 150, alignment: .leading)
             transport(music, size: 17, play: 44)
@@ -577,8 +587,11 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
         VStack(spacing: 14) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(music.track?.title ?? "").font(.system(size: 21, weight: .bold)).lineLimit(1)
-                    Text(MusicSkinParts.byline(music.track)).font(.system(size: 15)).foregroundStyle(.secondary).lineLimit(1)
+                    MusicTrackLink(.album, track: music.track) {
+                        Text(music.track?.title ?? "").font(.system(size: 21, weight: .bold)).lineLimit(1)
+                    }
+                    MusicBylineLinks(track: music.track)
+                        .font(.system(size: 15)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 MusicLikeCurrentButton(size: 20, frame: 40, off: .white.opacity(0.8)) { Circle().fill(.clear).glassSurface(.regular, in: Circle()) }
@@ -662,6 +675,28 @@ extension TurntableDeck {
     }
 }
 
+/// Tells the stage what it follows, from a view of its own. Read in the skin's body, the song's position (ticking every
+/// quarter second) made the whole skin draw again on every tick, its top buttons and the Record Player menu with it: an
+/// open menu flickered, and picking a deck or a style lagged (#6290, #6400). Here a tick redraws only this empty view.
+private struct TurntableStageSync: View {
+    @Environment(Store.self) private var store
+    let director: TurntableDirector
+    let size: CGSize
+    let top: CGFloat
+    let bottom: CGFloat
+
+    var body: some View {
+        let music = store.music
+        Color.clear
+            .onChange(of: TurntableSync(music: music, size: size, top: top, bottom: bottom, browsing: director.browsing,
+                                        lyrics: director.lyrics, deck: director.stage?.kind), initial: true) { _, _ in
+                director.sync(music, size: size, top: top, bottom: bottom)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 /// What the stage follows: when any of it changes, the stage hears.
 private struct TurntableSync: Equatable {
     let queue: [String]
@@ -698,13 +733,15 @@ private struct TurntableDots: View {
     let playing: Bool
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The timeline stops while the app is off screen (`ScenePhase.hidesApp`), as the other skins' do.
+    @Environment(\.scenePhase) private var scenePhase
     @State private var clock = Date()
 
     var body: some View {
         GeometryReader { proxy in
             let grid = HeroDotGrid(box: proxy.size, pitch: 16, noiseScale: 220)
             if DotShaders.supported {
-                TimelineView(.animation(minimumInterval: 1 / 20, paused: !playing || reduceMotion)) { context in
+                TimelineView(.animation(minimumInterval: 1 / 20, paused: !playing || reduceMotion || scenePhase.hidesApp)) { context in
                     // Half the heroes' breathing pace: a backdrop, not a show.
                     let time = reduceMotion ? 0 : Float(context.date.timeIntervalSince(clock) * HeroCoverLook.breathing * 0.5)
                     Rectangle().fill(tint).brightness(0.3)
@@ -1078,10 +1115,7 @@ struct MusicTurntableTV: View {
                 caption(size: size)
                 if director.lyrics { lyricsColumn(music, size: size) }
             }
-            .onChange(of: TurntableSync(music: music, size: size, top: Self.top, bottom: Self.bottom, browsing: director.browsing,
-                                        lyrics: director.lyrics, deck: director.stage?.kind), initial: true) { _, _ in
-                director.sync(music, size: size, top: Self.top, bottom: Self.bottom)
-            }
+            .background { TurntableStageSync(director: director, size: size, top: Self.top, bottom: Self.bottom) }
         }
         .onChange(of: lyricsShown, initial: true) { _, shown in
             withAnimation(.smooth) {

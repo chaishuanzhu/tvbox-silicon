@@ -7,14 +7,15 @@ import TVCore
     /// The Mac and Apple TV list every kind at once, in rows; a phone or iPad starts on songs.
     /// Music extensions the listener imported search alongside the catalogs; with none, they answer nothing at once.
     #if os(macOS) || os(tvOS)
-    let musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog()], kind: .top)
+    let musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog(), MusicSpiderCatalog()], kind: .top)
     #else
-    let musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog()])
+    let musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog(), MusicSpiderCatalog()])
     #endif
     let music = MusicPlaybackSession()
     /// The Music page's charts, playlists and new albums; fetched when that page first shows.
     /// The music extensions' library groups come after the catalogs' shelves.
-    let musicBrowse = MusicBrowseModel(sources: MusicBrowseModel.defaultSources() + [MusicExtensionCatalog()])
+    /// The Music page's shelves, one source's at a time (`MusicHomeSource`).
+    let musicHomes = MusicHomes()
     let recommendationModel = RecommendationModel()
     /// The profile whose library is open (#1456). Everything below that is a `private(set) var` is that profile's, and
     /// `openProfile(_:)` replaces it with another's.
@@ -36,6 +37,8 @@ import TVCore
     private(set) var sourceOrder: SourceOrder
     /// The viewer's own source groups (#3670).
     private(set) var sourceFolders: SourceFolders
+    /// The viewer's names and notes for sources (#7202), shown in the merged subscription.
+    private(set) var sourceAliases: SourceAliases
     /// Check Sources (#3626): kept here so a check goes on while its page is closed.
     let sourceCheck = SourceCheck()
     /// Keeps the viewer's library the same on their other devices; nil for tests and QA's isolated data. Only the main
@@ -45,7 +48,11 @@ import TVCore
     private(set) var resumingHistoryID: String?
     private var resumeTask: Task<Void, Never>?
     /// Every enabled subscription merged in list order, plus configured cloud drives.
-    var subscription: Subscription?
+    var subscription: Subscription? {
+        didSet { refreshMusicSpiders() }
+    }
+    /// Bumps when a source is marked music or video (`SourceMediaKinds`), for menus and the Sources page.
+    private(set) var sourceKindsRevision = 0
     /// The address being typed in to add a subscription.
     var subscriptionAddress: String
     /// What to call the subscription being added; empty shows where it lives instead.
@@ -77,6 +84,8 @@ import TVCore
             if let channel = playing {
                 if let context = channel.historyContext { lineFallback.track(context) } else { lineFallback.reset() }
                 if let queue = listeningQueue(for: channel) { playing = nil; listen(queue, from: channel) }
+                // A saved episode that is only sound plays there too, from its file (#6585).
+                else if let queue = savedListeningQueue(for: channel) { playing = nil; listen(queue, from: channel, streaming: false) }
             } else {
                 lineFallback.reset()
             }
@@ -99,6 +108,7 @@ import TVCore
         liveGuide = guide
         liveLineupSource = source?.id
         playing = channel
+        refreshLiveLineIndex()
     }
     /// The playlist `liveLineup` is (`LiveSource.id`); nil for the favorites and a search's list.
     @ObservationIgnored private var liveLineupSource: String?
@@ -169,10 +179,10 @@ import TVCore
     var precacheNext: Bool {
         didSet { if persistsChanges { defaults.set(precacheNext, forKey: "precacheNextEpisode") } }
     }
-    /// How much of a single-file link is fetched ahead, in megabytes; a playlist's first segments come whole
-    /// either way.
-    var precacheSize: Int {
-        didSet { if persistsChanges { defaults.set(precacheSize, forKey: "precacheNextMegabytes") } }
+    /// How much of a single-file link is fetched ahead, in minutes of video (#4166: 100 MB is a minute of one 4K
+    /// episode and ten of another); a playlist's first segments come whole either way.
+    var precacheMinutes: Int {
+        didSet { if persistsChanges { defaults.set(precacheMinutes, forKey: StreamPrecache.minutesKey) } }
     }
     /// Playback reaches this percentage before the next episode's beginning is fetched, as Senplayer's
     /// precache does: fast-forwards and abandoned episodes pull nothing.
@@ -211,19 +221,42 @@ import TVCore
     /// A Settings row the assistant opened (`settings_open`): Settings scrolls to it and highlights it, as a search
     /// result does.
     var agentSettingsAnchor: String?
+    /// A section of the Sources page another page sent the viewer to (Music Settings' Music Sources row): Sources scrolls
+    /// to `library.<anchor>` and clears it.
+    var sourcesAnchor: String?
     /// The page the app opens on, kept per profile; Watch Now when unset (#1673, #2008, #2246).
     /// Stored, so the Settings picker shows a new choice at once (a value read from UserDefaults isn't observed).
     var launchSection: AppSection? {
         didSet {
+            // RSS moved into Sources: a launch page set to it (or the assistant setting it) opens on Sources.
+            if launchSection == .rss { launchSection = .sites }
             if let value = launchSection { defaults.set(value.rawValue, forKey: "launchSection") }
             else { defaults.removeObject(forKey: "launchSection") }
         }
     }
+    /// A saved launch page: RSS, a section until it moved into Sources, opens on Sources.
+    static func savedLaunchSection(_ raw: String?) -> AppSection? {
+        let section = AppSection(rawValue: raw ?? "")
+        return section == .rss ? .sites : section
+    }
     /// Where the app opens: the launch page, unless it is hidden now (Music before extras, Manga or Novels with no
     /// list), which would open on a tab that isn't there.
     var openingSection: AppSection {
-        launchSection.flatMap { hiddenSections.contains($0) ? nil : $0 } ?? .home
+        #if os(tvOS)
+        // Nor one switched off in Settings › Sidebar: then Watch Now, or the sidebar's first section without it.
+        let shown = sidebarLayout.shown(hiding: hiddenSections)
+        return launchSection.flatMap { shown.contains($0) ? $0 : nil } ?? (shown.contains(.home) ? .home : shown.first ?? .settings)
+        #else
+        return launchSection.flatMap { hiddenSections.contains($0) ? nil : $0 } ?? .home
+        #endif
     }
+    #if os(tvOS)
+    /// Apple TV's sidebar as arranged in Settings › Sidebar (#5975, #5359, #1633). Stored, so the sidebar follows the
+    /// editor at once; kept for the device rather than per profile, as the phone's tab bar is.
+    var sidebarLayout = TVSidebarLayout(stored: UserDefaults.standard.string(forKey: TVSidebarLayout.storageKey) ?? "") {
+        didSet { UserDefaults.standard.set(sidebarLayout.stored, forKey: TVSidebarLayout.storageKey) }
+    }
+    #endif
     /// The Mac sidebar folds away while the manga reader fills the window, and comes back when it closes.
     /// macOS 26 floats the sidebar over the page, so it covered the left part of every comic page.
     var hidesSidebar = false
@@ -243,14 +276,20 @@ import TVCore
         currentProfileUnlocksExtras || otherProfileUnlocksExtras
     }
     /// Sections kept out of the tab bar and sidebar until then; Manga while no Venera comic source list
-    /// is subscribed, RSS while no feed is (each is added with Add Subscription, like any other).
+    /// is subscribed (added with Add Subscription, like any other). Music shows once an LX Music source is
+    /// added, as Manga and Novels do with theirs: the sources page lets anyone add one, and without the
+    /// section there is nowhere to play it from (#7209).
     var hiddenSections: [AppSection] {
         // Cloud Files is part of Sources now: a signed-in drive's tile there opens its files. The section stays so saved
         // tab orders and launch pages still read; it is never listed.
-        var hidden: [AppSection] = extrasUnlocked ? [.files] : [.music, .files]
-        if MangaStore.shared.repositories.isEmpty { hidden.append(.manga) }
-        if NovelStore.shared.lists.isEmpty { hidden.append(.novels) }
-        if FeedStore.shared.feeds.isEmpty { hidden.append(.rss) }
+        var hidden: [AppSection] = extrasUnlocked || !lxSources.isEmpty ? [.files] : [.music, .files]
+        // Novels/Manga stay findable once extras are unlocked (their welcome pages explain adding a source,
+        // #6091), and while the shelf still holds books even if every list was deleted.
+        if !extrasUnlocked, MangaStore.shared.repositories.isEmpty,
+           MangaStore.shared.favorites.isEmpty, MangaStore.shared.history.isEmpty { hidden.append(.manga) }
+        if !extrasUnlocked, NovelStore.shared.lists.isEmpty, NovelStore.shared.shelf.isEmpty { hidden.append(.novels) }
+        // RSS is on the Sources page now (Sources › RSS); like Cloud Files, the section stays only so saved values read.
+        hidden.append(.rss)
         return hidden
     }
     /// The open profile's defaults: the main defaults for the main profile.
@@ -389,8 +428,14 @@ import TVCore
         playbackDefaults = library.playback
         playbackHistory = library.history
         profileFolder = library.folder
+        if defaults === UserDefaults.standard && !Self.isolated(defaults) {
+            // Comics are each profile's too (#7714, #7700). A comic source's own data is the device's, by its key: it
+            // stays while any profile still has the source.
+            MangaSources.profileRoots = { Profiles.shared.all.map { Profiles.shared.mangaStorage(for: $0).root } }
+            MangaStore.shared.open(Profiles.shared.mangaStorage(for: profile), defaults: library.defaults)
+        }
         // A saved launch page beats Watch Now; QA's forced section still overrides it later.
-        launchSection = AppSection(rawValue: library.defaults.string(forKey: "launchSection") ?? "")
+        launchSection = Self.savedLaunchSection(library.defaults.string(forKey: "launchSection"))
         pinnedSources = PinnedSources(defaults: library.playback)
         watchNowLayout = WatchNowLayout(defaults: library.playback, legacy: defaults)
         pinnedTabs = PinnedTabs(defaults: library.playback)
@@ -404,6 +449,7 @@ import TVCore
         #endif
         sourceOrder = SourceOrder(defaults: library.playback)
         sourceFolders = SourceFolders(defaults: library.playback)
+        sourceAliases = SourceAliases(defaults: library.playback)
         cloudSync = defaults === UserDefaults.standard && !Self.isolated(defaults) ? CloudSync() : nil
         let profileFavorites = Favorites(defaults: Self.qaLibraryDefaults(base: defaults) ?? library.defaults)
         favorites = profileFavorites
@@ -413,7 +459,7 @@ import TVCore
         followedTitles = FollowedTitles(defaults: library.defaults)
         autoPlayNext = library.defaults.object(forKey: "autoPlayNextEpisode") == nil || library.defaults.bool(forKey: "autoPlayNextEpisode")
         precacheNext = library.defaults.object(forKey: "precacheNextEpisode") == nil || library.defaults.bool(forKey: "precacheNextEpisode")
-        precacheSize = library.defaults.object(forKey: "precacheNextMegabytes") == nil ? StreamPrecache.defaultMegabytes : max(1, library.defaults.integer(forKey: "precacheNextMegabytes"))
+        precacheMinutes = StreamPrecache.minutes(library.defaults)
         precacheProgress = library.defaults.object(forKey: "precacheNextProgress") == nil ? StreamPrecache.defaultProgress : min(95, max(10, library.defaults.integer(forKey: "precacheNextProgress")))
         guideAddresses = library.defaults.dictionary(forKey: "liveGuideAddresses") as? [String: String] ?? [:]
         subscriptionAddress = ""
@@ -463,6 +509,7 @@ import TVCore
         setUpListening()
         // A liked song keeps the cover and catalogs found for it while it played (#3865).
         music.trackWidened = { [weak self] track in self?.favorites.widen(track) }
+        watchSourceAliases()
         if profile.isMain { setUpCloudSync() } else { cloudSync?.isSuspended = true }
         // The launch page (#1673), now that every list that hides a section is read.
         section = openingSection
@@ -473,6 +520,10 @@ import TVCore
     }
     /// Reads the open profile's subscription list and the saved copy of each, then merges them.
     private func loadSubscriptions(resetting: Bool) {
+        // The recommendation source used to be one global pick; give a profile that has never chosen one
+        // the value it would have had before profiles, so opening it after an upgrade keeps that pick (#6786).
+        // The main profile reads the standard defaults itself, so adopt is a no-op for it.
+        RecommendationSource.adopt(from: baseDefaults, into: defaults)
         SubscriptionAutoUpdate.migrate()
         let saved = defaults.data(forKey: "subscriptions").flatMap { try? JSONDecoder().decode([SubscriptionEntry].self, from: $0) }
         var entries = saved ?? [], copies: [String: Subscription] = [:]
@@ -522,6 +573,9 @@ import TVCore
         Profiles.shared.select(target)
         profile = Profiles.shared.current
         let library = Self.library(for: profile, base: baseDefaults)
+        // The profile's comics (#7714, #7700), before iCloud listens again below: the main profile's sync must only
+        // ever read the main profile's shelf and sources.
+        MangaStore.shared.open(Profiles.shared.mangaStorage(for: profile), defaults: library.defaults)
         defaults = library.defaults
         playbackDefaults = library.playback
         playbackHistory = library.history
@@ -535,6 +589,7 @@ import TVCore
         hiddenLiveSources = HiddenLiveSources(defaults: library.playback)
         sourceOrder = SourceOrder(defaults: library.playback)
         sourceFolders = SourceFolders(defaults: library.playback)
+        sourceAliases = SourceAliases(defaults: library.playback)
         favorites = Favorites(defaults: Self.qaLibraryDefaults(base: baseDefaults) ?? library.defaults)
         MusicOwnModel.install(favorites)
         playlists = MusicPlaylists(defaults: Self.qaLibraryDefaults(base: baseDefaults) ?? library.defaults)
@@ -543,15 +598,16 @@ import TVCore
         searchModel.order = sourceOrder
         autoPlayNext = library.defaults.object(forKey: "autoPlayNextEpisode") == nil || library.defaults.bool(forKey: "autoPlayNextEpisode")
         precacheNext = library.defaults.object(forKey: "precacheNextEpisode") == nil || library.defaults.bool(forKey: "precacheNextEpisode")
-        precacheSize = library.defaults.object(forKey: "precacheNextMegabytes") == nil ? StreamPrecache.defaultMegabytes : max(1, library.defaults.integer(forKey: "precacheNextMegabytes"))
+        precacheMinutes = StreamPrecache.minutes(library.defaults)
         precacheProgress = library.defaults.object(forKey: "precacheNextProgress") == nil ? StreamPrecache.defaultProgress : min(95, max(10, library.defaults.integer(forKey: "precacheNextProgress")))
         guideAddresses = library.defaults.dictionary(forKey: "liveGuideAddresses") as? [String: String] ?? [:]
         subscriptionAddress = ""; subscriptionName = ""; error = nil; notice = nil; importError = nil
         // The new lists' revisions can match the old ones', so the cached rows go by hand.
         rememberSiteLists("")
         loadSubscriptions(resetting: true)
-        launchSection = AppSection(rawValue: defaults.string(forKey: "launchSection") ?? "")
+        launchSection = Self.savedLaunchSection(defaults.string(forKey: "launchSection"))
         section = openingSection
+        watchSourceAliases()
         if profile.isMain { setUpCloudSync() }
         cloudSync?.isSuspended = !profile.isMain
         Diagnostics.shared.record(.info, "profile", "opened \(profile.isMain ? "main" : "other") profile")
@@ -587,7 +643,7 @@ import TVCore
     /// other sources, for one whose streams turned out to be videos, and when the episode's details aren't at hand.
     private func listeningQueue(for channel: Channel) -> MusicQueue? {
         guard !playsAsVideo, let context = channel.historyContext, let catalog = catalog(for: channel),
-              AudioSources.isCandidate(catalog.client.site),
+              AudioSources.isCandidate(catalog.client.site, origin: catalog.client.origin),
               !AudioSourceVerdicts(defaults: playbackDefaults).showsVideo(context),
               let episode = context.episode(in: catalog.video.episodes) else { return nil }
         return AudioSources.queue(video: catalog.video, from: episode, site: catalog.client.site, origin: catalog.client.origin)
@@ -604,8 +660,44 @@ import TVCore
         #endif
     }
 
-    /// Plays the queue from the channel's stream, where this chapter stopped last time.
-    private func listen(_ queue: MusicQueue, from channel: Channel) {
+    /// A finished download in Offline Cache that is only sound, in the music player's queue (#6585): an episode of a
+    /// listening source (`AudioSources`) or a sound file, with the other saved episodes of its show around it. Each
+    /// plays from its file (`resolveListening`). Nil when its source is no longer in the subscription: with no history
+    /// entry to keep its place under, it stays in the video player.
+    private func savedListeningQueue(for channel: Channel) -> MusicQueue? {
+        guard !playsAsVideo, channel.url.scheme == DownloadLibrary.scheme, let context = channel.historyContext,
+              !AudioSourceVerdicts(defaults: playbackDefaults).showsVideo(context),
+              let id = channel.url.host(), let item = DownloadLibrary.shared.item(id: id), item.status == .completed,
+              isListening(item) else { return nil }
+        var tracks: [MusicTrack] = [], start = 0
+        for saved in DownloadLibrary.shared.completedEpisodes(inShowOf: channel.url) {
+            guard let savedContext = saved.id == item.id ? context : saved.historyContext(in: subscription) else { continue }
+            if saved.id == item.id { start = tracks.count }
+            tracks.append(MusicTrack(source: savedContext, address: saved.source.address))
+        }
+        guard !tracks.isEmpty else { return nil }
+        let first = max(0, min(start - AudioSources.queueLimit / 10, tracks.count - AudioSources.queueLimit))
+        return MusicQueue(tracks: Array(tracks[first..<min(tracks.count, first + AudioSources.queueLimit)]), start: start - first)
+    }
+
+    /// Sound only: a file of sound (by its extension), or an episode of a source played in the music player.
+    private func isListening(_ item: DownloadItem) -> Bool {
+        if let media = item.media, AudioSources.soundExtensions.contains((media as NSString).pathExtension.lowercased()) { return true }
+        guard let subscription, let site = subscription.sites.first(where: { $0.key == item.source.siteKey }) else { return false }
+        return AudioSources.isCandidate(site, origin: site.origin(or: subscription.origin))
+    }
+
+    /// The finished download of a source's episode, when it was saved: the music player plays it from there.
+    private func savedDownload(for context: PlaybackHistoryContext) -> DownloadItem? {
+        DownloadLibrary.shared.items.first {
+            $0.status == .completed && $0.source.videoID == context.videoID && $0.source.episodeID == context.episodeID
+                && $0.source.flag == context.episodeFlag && $0.historyContext(in: subscription)?.id == context.id
+        }
+    }
+
+    /// Plays the queue from the channel's stream (or, not `streaming`, each episode from where `resolveListening`
+    /// finds it), where this chapter stopped last time.
+    private func listen(_ queue: MusicQueue, from channel: Channel, streaming: Bool = true) {
         var position = channel.resumePosition
         if position == nil, let context = channel.historyContext,
            let saved = playbackHistory.entries.first(where: { $0.id == context.id }),
@@ -613,7 +705,7 @@ import TVCore
             position = saved.resumePosition
         }
         Diagnostics.shared.record(.info, "music", "listening source \(channel.historyContext?.sourceKey ?? "-") queue=\(queue.tracks.count)")
-        music.play(queue, at: position, stream: channel)
+        music.play(queue, at: position, stream: streaming ? channel : nil)
         #if os(iOS)
         // Opened as a video opens its player (Apple TV's `play` does the same). The page the chapter was chosen on
         // has no music strip: the iPhone watch page hides the tab bar that holds it, and an iPad shows it only on
@@ -625,6 +717,14 @@ import TVCore
     /// The music player gets a source's streams from here, saves where a book is in the playback history, and hands
     /// an episode with a picture, or one it can't play, to the video player.
     private func setUpListening() {
+        NotificationCenter.default.addObserver(forName: SourceMediaKinds.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.sourceKindsRevision += 1
+                self.refreshMusicSpiders()
+            }
+        }
+        refreshMusicSpiders()
         // A book's intro and outro times are the profile's, as a series' are (#1486).
         music.skipDefaults = { [weak self] in self?.playbackDefaults ?? .standard }
         music.resolveSource = { [weak self] source in
@@ -658,6 +758,24 @@ import TVCore
         }
     }
 
+    /// The sources marked music, for the music search, the Music page's shelves and the music channels. Their shelves
+    /// are fetched again when the list changes.
+    func refreshMusicSpiders() {
+        let list = subscription.map { MusicSpiders.marked(in: $0) } ?? []
+        let before = MusicSpiders.shared.all.map(\.id)
+        MusicSpiders.shared.set(list)
+        // Only once the Music page has shown its shelves: at launch they load when the page first opens.
+        guard list.map(\.id) != before else { return }
+        musicHomes.sourcesChanged(.spider)
+    }
+
+    /// Marks a source music or video, or leaves it to its name. Marked music, a stream of it that once had a picture no
+    /// longer sends its episodes to the video player.
+    func setMediaKind(_ kind: SourceMediaKind, for site: Site, origin: URL) {
+        if kind == .music { AudioSourceVerdicts(defaults: playbackDefaults).forget(SourceMediaKinds.id(site, origin: origin)) }
+        SourceMediaKinds.set(kind, for: site, origin: origin)
+    }
+
     /// An audiobook chapter that didn't play: its source lists the book's chapters again and listening goes on from them
     /// when the chapter has a new address there. Some sources put signed sound addresses, which expire, in the table of
     /// contents, and after the app was closed Continue failed until the book was found again (#1840). Once a chapter in
@@ -684,6 +802,11 @@ import TVCore
     private func resolveListening(_ source: MusicSourceEpisode) async throws -> Channel {
         if let item = NovelListening.item(source) { return try await NovelListening.channel(for: item) }
         let context = source.context
+        // An episode saved in Offline Cache plays from its file, offline too (#6585).
+        if let saved = savedDownload(for: context) {
+            let address = try await DownloadLibrary.shared.playbackAddress(for: DownloadLibrary.shared.channel(for: saved).url)
+            return Channel(name: context.displayName, group: L10n.text("Offline Cache"), url: address, skipScope: context.id, historyContext: context)
+        }
         guard let client = historyClient(PlaybackHistoryEntry(context: context, position: 0, duration: 0, updatedAt: Date())) else {
             throw TVError.unsupported(L10n.text("This history source is no longer in the current subscription. Restore that subscription to continue."))
         }
@@ -772,7 +895,9 @@ import TVCore
     /// adds every subscription it lists, switched off, for the viewer to choose from.
     /// `address` is one typed in Settings, or one a link or a file handed over; `name` labels it the way a
     /// typed name does, and stays empty for a file.
-    func importSubscription(address: String? = nil, name: String? = nil) async {
+    /// `group`: a group of the viewer's own (`SourceFolders`) that every source a subscription brings goes into, as if
+    /// each were moved there from its menu. Chosen in Add a Source; ignored for what is not a subscription of sources.
+    func importSubscription(address: String? = nil, name: String? = nil, group: String? = nil) async {
         guard !importing else {
             // A refresh, restore or another import is running: say so instead of dropping the import
             // silently, which read as "Confirm does nothing" while the sheet dismissed as if it had
@@ -796,6 +921,7 @@ import TVCore
                     if !title.isEmpty { subscriptions[index].name = title }
                 } else { subscriptions.append(entry) }
                 keep(value, for: entry)
+                if let group { sourceFolders.move(value.sites, origin: value.origin, to: group) }
                 if persistsChanges { defaults.set(url.absoluteString, forKey: "subscriptionAddress") }
                 notice = L10n.text("Imported sources: %lld · Live playlists: %lld", value.sites.count, value.lives.count)
             case .directory(let entries):
@@ -804,7 +930,9 @@ import TVCore
                 notice = L10n.text("This address lists %lld subscriptions. They were added switched off; turn on the ones you want.", added.count)
             case .comicSources(let count):
                 // Comic source lists feed Manga (and show it); they are listed under Subscriptions too.
-                MangaStore.shared.addRepository(url)
+                // The name typed for it is kept, as a book source list's is (#3501).
+                let title = (address == nil ? subscriptionName : (name ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+                MangaStore.shared.addRepository(url, name: title)
                 notice = L10n.text("Added a Venera comic source list (%lld sources). Choose the ones to install in Comic Sources.", count)
             case .novelSources(let count, let data):
                 // Book source lists feed Novels (and show it); they are listed under Subscriptions too.
@@ -821,7 +949,7 @@ import TVCore
                 let added = Set(LXSourceLibrary.shared.sources.map(\.id))
                 let source = try await LXSourceLibrary.shared.add(script: script, origin: ImportedFiles.isImported(url.absoluteString) ? nil : url)
                 notice = added.contains(source.id) ? L10n.text("“%@” is already added.", source.info.name)
-                    : L10n.text("Added the LX Music source “%@”. Music plays songs through it; manage it in Music Settings › LX Music Sources.", source.info.name)
+                    : L10n.text("Added the LX Music source “%@”. Music plays songs through it; manage it in Sources › Music.", source.info.name)
             case .alist(let servers):
                 // AList servers are browsed in Cloud Files, not merged as sources.
                 let saved = try AListServers.add(servers)
@@ -858,9 +986,9 @@ import TVCore
 
     /// The file picker's answer. When the picker could not hand the files over, it says why instead of doing nothing
     /// (#3683: the picked script was ticked, Open closed the picker, and nothing was added or shown).
-    func importSubscriptionFiles(_ result: Result<[URL], Error>) async {
+    func importSubscriptionFiles(_ result: Result<[URL], Error>, group: String? = nil) async {
         switch result {
-        case .success(let files): await importSubscriptionFiles(files)
+        case .success(let files): await importSubscriptionFiles(files, group: group)
         case .failure(let error as CocoaError) where error.code == .userCancelled: break
         case .failure(let error):
             Diagnostics.shared.failure("subscription", "file picker", error)
@@ -874,7 +1002,7 @@ import TVCore
     /// is imported as the subscription; scripts picked alongside one are supporting files, not spiders of their own.
     /// Scripts picked on their own each import as a spider, one after another (#4408: only the first one was added);
     /// one that fails names its file and the rest still go in. Files that add nothing leave no copy behind.
-    func importSubscriptionFiles(_ files: [URL]) async {
+    func importSubscriptionFiles(_ files: [URL], group: String? = nil) async {
         guard !files.isEmpty else { return }
         var copied: [URL] = []
         for file in files {
@@ -896,7 +1024,7 @@ import TVCore
         var added = 0
         for imported in targets {
             let address = imported.absoluteString, known = subscriptions.contains { $0.address == address }
-            await importSubscription(address: address)
+            await importSubscription(address: address, group: group)
             if let error = importError {
                 failure = targets.count > 1 ? "\(imported.lastPathComponent): \(error)" : error
             } else {
@@ -959,6 +1087,31 @@ import TVCore
         saveSubscriptionList()
         if enabled, documents[entry.address] == nil { await restoreSubscription() } else { rebuildSubscription() }
     }
+    /// Turns several subscriptions on or off with one save and one merge (#6827): a merge per subscription, as turning
+    /// them one by one does, took a while for a list of hundreds.
+    func setSubscriptions(_ addresses: Set<String>, enabled: Bool) async {
+        var changed = false
+        for index in subscriptions.indices where addresses.contains(subscriptions[index].address) && subscriptions[index].enabled != enabled {
+            subscriptions[index].enabled = enabled
+            changed = true
+        }
+        guard changed else { return }
+        saveSubscriptionList()
+        if enabled, subscriptions.contains(where: { addresses.contains($0.address) && documents[$0.address] == nil }) {
+            await restoreSubscription()
+        } else {
+            rebuildSubscription()
+        }
+    }
+    /// Sets the viewer's own note on a subscription (#6275); empty clears it.
+    func noteSubscription(_ entry: SubscriptionEntry, to note: String) {
+        guard let index = subscriptions.firstIndex(where: { $0.address == entry.address }) else { return }
+        // Kept as typed, spaces and all; whitespace alone is no note.
+        let value = note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : note
+        guard subscriptions[index].note != value else { return }
+        subscriptions[index].note = value
+        saveSubscriptionList()
+    }
     /// Names a subscription in Settings and Sources; an empty name shows where it lives again.
     func renameSubscription(_ entry: SubscriptionEntry, to name: String) {
         guard let index = subscriptions.firstIndex(where: { $0.address == entry.address }), subscriptions[index].name != name else { return }
@@ -1019,6 +1172,7 @@ import TVCore
         searchSources.moveOrigin(from: old, to: new)
         sourceOrder.moveOrigin(from: old, to: new)
         sourceFolders.moveOrigin(from: old, to: new)
+        sourceAliases.moveOrigin(from: old, to: new)
         SourceHealth.shared.moveOrigin(from: old, to: new)
         playbackHistory.moveOrigin(from: old, to: new)
         favorites.moveOrigin(from: old, to: new)
@@ -1187,6 +1341,7 @@ import TVCore
     private func setUpCloudSync() {
         guard let sync = cloudSync else { return }
         let favorites = favorites, history = playbackHistory, pinned = pinnedSources, tabs = pinnedTabs, layout = tabLayout, hidden = hiddenSources, order = sourceOrder, folders = sourceFolders
+        let aliases = sourceAliases
         let hiddenLive = hiddenLiveSources, searched = searchSources, watchNow = watchNowLayout
         let followed = followedShows
         let titles = followedTitles
@@ -1198,7 +1353,9 @@ import TVCore
                       apply: { history.adopt($0.map(\.value)) })
         sync.register("subscriptions", current: { [weak self] in self?.syncedSubscriptions ?? [:] }, apply: { [weak self] in self?.adoptSubscriptions($0) })
         // After the list, so a file arrives in the same merge as the subscription that names it (#1235).
-        sync.register("importedFiles", current: { [weak self] in ImportedFiles.syncedTexts(for: self?.subscriptions.map(\.address) ?? []) },
+        // Files take what the other kinds leave of iCloud's room, from 160 KB up to 512 KB compressed.
+        sync.register("importedFiles", limit: ImportedFiles.largestSyncBudget + 64 * 1024,
+                      current: { [weak self] in self?.syncedImportedFiles ?? [:] },
                       apply: { [weak self] items in
                           guard ImportedFiles.adopt(Dictionary(items.map { ($0.id, $0.value) }, uniquingKeysWith: { first, _ in first })) else { return }
                           Task { await self?.restoreSubscriptionWhenIdle() }
@@ -1219,6 +1376,9 @@ import TVCore
         // Only "on" is an item: a new device's default (off) is no change, so it can't switch the order off everywhere.
         sync.register("sourceOrderOn", current: { order.enabled ? ["on": true] : [:] }, apply: { if order.enabled == $0.isEmpty { order.enabled = !$0.isEmpty } })
         sync.register("sourceFolders", current: { folders.syncValues }, apply: { folders.adopt($0.map(\.value)) })
+        // The viewer's names and notes for sources (#7202).
+        sync.register("sourceAliases", current: { aliases.syncValues },
+                      apply: { aliases.adopt(Dictionary($0.map { ($0.id, $0.value) }, uniquingKeysWith: { first, _ in first })) })
         // AList, WebDAV and Emby servers, by address only: passwords stay in the local file (#2884).
         sync.register("alistServers", current: { AListServers.syncValues }, apply: { AListServers.adopt($0) })
         // The listener's playlists, liked albums and playlists, and liked artists (#1982, #4851, #5389). Liked songs are
@@ -1229,6 +1389,11 @@ import TVCore
         sync.register("musicArtists", current: { favorites.artistSyncValues }, apply: { favorites.adoptArtists($0) })
         // Liked songs of the listener's own servers and folders, apart from "favorites", which older builds read whole.
         sync.register("musicOwnSongs", current: { favorites.ownSongSyncValues }, apply: { favorites.adoptOwnSongs($0) })
+        // The Favorites page's pins and folders (#7190, #1540), apart from "favorites" for the same reason.
+        sync.register("favoritePins", current: { favorites.pinSyncValues }, apply: { favorites.adoptPins(CloudSync.ordered($0)) })
+        sync.register("favoriteFolders", current: { favorites.folderSyncValues }, apply: { favorites.adoptFolders($0.map(\.value)) })
+        favorites.onPinsChange = { sync.changed("favoritePins") }
+        favorites.onFoldersChange = { sync.changed("favoriteFolders") }
         playlists.onChange = { sync.changed("musicPlaylists") }
         favorites.onCollectionsChange = { sync.changed("musicCollections") }
         favorites.onArtistsChange = { sync.changed("musicArtists") }
@@ -1246,6 +1411,7 @@ import TVCore
         searched.onChange = { sync.changed("searchSources") }
         order.onChange = { sync.changed("sourceOrder"); sync.changed("sourceOrderOn") }
         folders.onChange = { sync.changed("sourceFolders") }
+        aliases.onChange = { sync.changed("sourceAliases") }
         if alistServersObserver == nil {
             alistServersObserver = NotificationCenter.default.addObserver(forName: AListServers.changed, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.cloudSync?.changed("alistServers") }
@@ -1264,6 +1430,11 @@ import TVCore
                       apply: { EpisodeSkipSettings.adopt($0, defaults: skipDefaults) })
         sync.register("musicSources", current: { lx.syncValues }, apply: { lx.adopt($0) })
         sync.register("musicExtensions", current: { extensions.syncValues }, apply: { extensions.adopt($0) })
+        #if !os(tvOS)
+        // Each extension's Allow for Source Variables and cookies (#7304), after the extensions so one arriving takes
+        // its answer in the same merge. Apple TV never asks, and takes none.
+        sync.register("musicExtensionAccess", current: { extensions.accessSyncValues() }, apply: { extensions.adoptAccess($0) })
+        #endif
         sync.register("mangaRepositories", current: { manga.syncRepositories }, apply: { manga.adoptRepositories($0) })
         sync.register("mangaSources", current: { manga.syncValues }, apply: { manga.adopt($0) })
         sync.register("novelLists", current: { novels.syncLists }, apply: { novels.adoptLists($0) })
@@ -1281,7 +1452,8 @@ import TVCore
         let kinds: [(Notification.Name, [String])] = [
             (EpisodeSkipSettings.changed, ["episodeSkipTimes"]),
             (LXSourceLibrary.changed, ["musicSources"]),
-            (MusicExtensionLibrary.changed, ["musicExtensions"]),
+            (MusicExtensionLibrary.changed, ["musicExtensions", "musicExtensionAccess"]),
+            (MusicExtensionAccess.changed, ["musicExtensionAccess"]),
             (MangaSources.changed, ["mangaRepositories", "mangaSources"]),
             (NovelSources.savedNotification, ["novelLists", "novelSwitches"]),
             (LivePlugins.changed, ["livePluginSources", "livePlugins"]),
@@ -1294,6 +1466,13 @@ import TVCore
                 MainActor.assumeIsolated { for key in keys { self?.cloudSync?.changed(key) } }
             }
         }
+    }
+    /// The imported files' budget in iCloud now: what the other kinds leave of its room.
+    var importedFilesSyncBudget: Int {
+        ImportedFiles.syncBudget(room: cloudSync?.room(for: "importedFiles"))
+    }
+    private var syncedImportedFiles: [String: String] {
+        ImportedFiles.syncedTexts(for: subscriptions.map(\.address), budget: importedFilesSyncBudget)
     }
     private var syncedSubscriptions: [String: SyncedSubscription] {
         Dictionary(subscriptions.enumerated().map { ($0.element.address, SyncedSubscription(entry: $0.element, rank: $0.offset)) },
@@ -1320,14 +1499,114 @@ import TVCore
     static let backupSettings: [String: BackupValue.Kind] = [
         "app.appearance": .string, DanmakuPreference.key: .bool, VideoEnhancement.upscaleKey: .bool, VideoEnhancement.smoothKey: .bool,
         VideoEnhancement.hdrKey: .bool, TMDBMatch.key: .bool, MetadataProxy.key: .bool, ErrorReports.key: .bool, PlaybackSkipLookup.enabledKey: .bool, PlaybackInfo.key: .bool,
+        DolbyVisionFEL.key: .bool,
+        // General and appearance
+        "iconStyle": .string, "colorTheme": .string, "showsMediaBadges": .bool, "content.appScript": .bool,
+        "subscriptions.autoUpdateInterval": .int, "followUpdateAlertsEnabled": .bool, "showsHistoryFileDetails": .bool, "live.onAirBadges": .bool,
+        // Discover's Edit Layout (#6890)
+        "discover.sectionOrder": .string, "discover.hiddenSections": .string, "discover.doubanShown": .bool,
+        "discover.autoplayTrailers": .bool, "discover.autoSearchSources": .bool, "favorites.discoverMovies": .bool,
+        // Playback
+        "playback.qualityDefault": .string, "player.playbackSpeed": .double, "player.fineSpeedControl": .bool, "player.controlsStyle": .string,
+        "player.skipAds": .bool, "player.showsTags": .bool, "live.playLastChannel": .bool, "live.mergePlaylists": .bool,
+        "videoSDRToHDRStrength": .string, "player.networkSpeed": .bool, "player.infoHideAfter": .double,
+        "player.bufferAhead": .int,
+        "tmdbKeepSourceIntro": .bool, "subtitleSearchSeconds": .double, "watchPage.autoPlay": .bool, "watchPage.startsFullScreen": .bool,
+        "watchPage.autoPlaySeries": .bool, "player.fullScreenOrientation": .string, "player.startsMuted": .bool,
+        "downloads.portraitPlayback": .bool, "player.tags.look": .string, "player.tags.size": .string,
+        // Controls, gestures and player buttons
+        "player.keepControlsVisible": .bool, "player.controlsHideDelay": .double, "player.lockSide": .string, "player.backgroundSound": .bool,
+        "player.doubleTap": .string, "player.holdSpeed": .double, "player.skipSeconds": .double, "player.slidesLevels": .bool,
+        "player.scrubThumbnails": .bool, "player.button.pictureSize": .bool, "player.button.pictureAspect": .bool, "player.button.danmaku": .bool, "player.button.subtitles": .bool,
+        "player.button.rotate": .bool, "player.button.saveFrame": .bool, "player.button.favorite": .bool,
+        // Danmaku
+        "danmakuArea": .int, "danmakuFontSize": .double, "danmakuOpacity": .double, "danmakuSpeed": .double,
+        "danmakuLineSpacing": .double, "danmakuDensity": .int, "danmakuScroll": .bool, "danmakuTop": .bool,
+        "danmakuBottom": .bool, "danmakuShowsColors": .bool, "danmakuBlockedWords": .string, "danmakuAutoMatch": .bool,
+        "danmakuOfficialLookup": .bool,
     ]
+    /// The keys every backup before `settingsKeys` (#6342) held. Replace clears only these when such a backup lacks one;
+    /// a key added to the list since is left as this device has it.
+    static let legacyBackupSettings: Set<String> = [
+        "app.appearance", DanmakuPreference.key, VideoEnhancement.upscaleKey, VideoEnhancement.smoothKey, VideoEnhancement.hdrKey,
+        TMDBMatch.key, MetadataProxy.key, ErrorReports.key, PlaybackSkipLookup.enabledKey, PlaybackInfo.key,
+    ]
+
+    /// The backup's app-wide preferences this build takes, and the keys whose value it refused. A key added since the
+    /// first list (#6342) is taken only as a value its Settings row could hold (the assistant's catalog checks the same
+    /// way: a choice among the row's choices, a number in its range, on or off): a damaged or hand-edited file, or a
+    /// value only another platform offers (Custom colours, which the backup doesn't carry), leaves this device's own.
+    static func restorableSettings(_ settings: [String: BackupValue]) -> (accepted: [String: BackupValue], refused: Set<String>) {
+        var accepted: [String: BackupValue] = [:], refused: Set<String> = []
+        let catalog = AgentSettingsCatalog.settings
+        for (key, value) in settings {
+            if legacyBackupSettings.contains(key) { accepted[key] = value; continue }
+            // Edit Layout lives on Discover, outside the Settings catalog. Featured Titles is fixed
+            // at the top, and Douban's visibility has its own switch.
+            if key == "discover.sectionOrder" || key == "discover.hiddenSections" {
+                let fixed: DiscoverSection = key == "discover.sectionOrder" ? .hero : .douban
+                guard case .string(let text) = value, Self.validSections(text, excluding: fixed) else {
+                    refused.insert(key)
+                    continue
+                }
+                accepted[key] = value
+                continue
+            }
+            if discoverLayoutSwitches.contains(key) {
+                if case .bool = value { accepted[key] = value } else { refused.insert(key) }
+                continue
+            }
+            let json: JSONValue? = switch value {
+            case .bool(let on): .bool(on)
+            case .int(let number): .number(Double(number))
+            case .double(let number): number.isFinite ? .number(number) : nil
+            case .string(let text): .string(text)
+            case .strings, .map: nil
+            }
+            guard let json, let setting = catalog.first(where: { $0.key == key }), Self.restorable(json, as: setting, decimal: backupSettings[key] == .double) else {
+                refused.insert(key)
+                continue
+            }
+            accepted[key] = value
+        }
+        return (accepted, refused)
+    }
+
+    /// Edit Layout's on/off switches: Douban's shelf, Autoplay Trailers (#6905), Auto Search Sources (#6742) and
+    /// Show Favorite Movies in Favorites (#6854). Each is taken only as on or off.
+    static let discoverLayoutSwitches: Set<String> = [
+        "discover.doubanShown", "discover.autoplayTrailers", "discover.autoSearchSources", "favorites.discoverMovies",
+    ]
+
+    private static func validSections(_ text: String, excluding fixed: DiscoverSection) -> Bool {
+        if text.isEmpty { return true }
+        var seen = Set<DiscoverSection>()
+        for id in text.split(separator: ",", omittingEmptySubsequences: false) {
+            guard let section = DiscoverSection(rawValue: String(id)), section != fixed, seen.insert(section).inserted else { return false }
+        }
+        return true
+    }
+
+    /// Whether a restored value is one the setting's row could hold here. Text (blocked words) is any text; a decimal
+    /// setting (a speed, or a danmaku size the older slider left between the menu's choices) any number within its
+    /// choices' span; anything else exactly one of the row's choices on this device and OS, or on/off.
+    private static func restorable(_ value: JSONValue, as setting: AgentSetting, decimal: Bool) -> Bool {
+        if setting.kind == .text { if case .string = value { return true }; return false }
+        if decimal, setting.kind == .choice, case .number(let number) = value {
+            let numbers = setting.choices().compactMap { choice -> Double? in if case .number(let n) = choice.value { n } else { nil } }
+            guard let low = numbers.min(), let high = numbers.max() else { return false }
+            return (low...high).contains(number)
+        }
+        guard let checked = try? setting.validate(value) else { return false }
+        return AgentSetting.same(checked, value)
+    }
 
     /// The open profile's library, through the objects the app shows.
     private var openLibrary: BackupLibrary {
         BackupLibrary(defaults: defaults, favorites: favorites, playlists: playlists, followedShows: followedShows,
                       followedTitles: followedTitles, history: playbackHistory, pinned: pinnedSources, hidden: hiddenSources,
                       search: searchSources, hiddenLive: hiddenLiveSources, order: sourceOrder,
-                      watchNow: watchNowLayout, folders: sourceFolders)
+                      watchNow: watchNowLayout, folders: sourceFolders, aliases: sourceAliases, pinnedTabs: pinnedTabs, tabLayout: tabLayout)
     }
 
     /// Another profile's library, from what it saved.
@@ -1350,12 +1629,24 @@ import TVCore
             document.profiles = [openLibrary.snapshot(profile, subscriptions: subscriptions)]
         }
         document.settings = BackupSettings.read(.standard, keys: Self.backupSettings)
+        document.settingsKeys = Self.backupSettings.keys.sorted()
         document.bookShelf = BackupShelves.books(NovelStore.shared.shelf)
-        document.comicFavorites = BackupShelves.comics(MangaStore.shared.favorites)
-        document.comicHistory = BackupShelves.comics(MangaStore.shared.history)
+        // Comics are each profile's (#7714, #7700): the main profile's in the document's own fields, where every build
+        // reads them (its sources below, with the other sources), each other profile's in its own entry.
+        let manga = MangaStore.shared
+        let mainComics = manga.backup(of: .main)
+        document.comicFavorites = mainComics.favorites
+        document.comicHistory = mainComics.history
+        if usesProfiles {
+            for index in document.profiles.indices {
+                guard let item = Profiles.shared.all.first(where: { $0.id == document.profiles[index].id }), !item.isMain else { continue }
+                document.profiles[index].comics = manga.backup(of: Profiles.shared.mangaStorage(for: item))
+            }
+        }
+        let mainSources = manga.sources(of: .main)
         return await Task.detached(priority: .utility) { [document] in
             var full = document
-            await BackupSources.snapshot(into: &full)
+            await BackupSources.snapshot(into: &full, comics: mainSources)
             return full
         }.value
     }
@@ -1364,8 +1655,21 @@ import TVCore
     /// else a new one; then the app's sources and servers. The open profile's new subscriptions load before it returns.
     func restoreBackup(_ document: BackupDocument, mode: BackupMode) async -> BackupReport {
         var report = BackupReport()
-        Diagnostics.shared.record(.info, "backup", "restore mode=\(mode.rawValue) profiles=\(document.profiles.count) version=\(document.version)")
-        BackupSettings.write(document.settings, to: .standard, keys: Self.backupSettings, mode: mode)
+        Diagnostics.shared.record(.info, "backup", "restore mode=\(mode.rawValue) profiles=\(document.profiles.count) version=\(document.version) parts=\(document.parts?.count ?? -1)")
+        // Copy from iPhone or iPad can leave parts out: those stay as they are here, even on Replace.
+        let parts = document.includedParts
+        if parts.contains(.settings) {
+            // Only values a Settings row could hold; a refused one leaves this device's value, even on Replace. A backup from
+            // before `settingsKeys` clears only the keys it could have held (#6342).
+            let (settings, refused) = Self.restorableSettings(document.settings)
+            if !refused.isEmpty { Diagnostics.shared.record(.warning, "backup", "restore skipped settings: \(refused.sorted().joined(separator: ","))") }
+            let covered = (document.settingsKeys.map(Set.init) ?? Self.legacyBackupSettings).subtracting(refused)
+            BackupSettings.write(settings, to: .standard, keys: Self.backupSettings, mode: mode, covered: covered)
+            // The colour theme is read once into ColorThemes; the restored choice shows at once, not at the next launch.
+            ColorThemes.shared.choose(UserDefaults.standard.string(forKey: ColorThemes.key).flatMap(ColorTheme.init(rawValue:)) ?? .standard)
+        }
+        // Other profiles' own comics (#7714, #7700), restored once their libraries are.
+        var profileComics: [(Profile, ProfileComics)] = []
         for backup in document.profiles {
             let target: Profile
             if !usesProfiles {
@@ -1378,32 +1682,41 @@ import TVCore
             } else {
                 target = Profiles.shared.add(named: backup.name)
             }
+            if usesProfiles, !target.isMain, let comics = backup.comics { profileComics.append((target, comics)) }
             report.subscriptions += backup.subscriptions.count
             report.favorites += backup.favorites.count + backup.musicCollections.count + backup.playlists.count
             report.history += backup.history.count
             if target.id == profile.id {
-                replaceSubscriptions(with: openLibrary.restore(backup, subscriptions: subscriptions, mode: mode))
+                replaceSubscriptions(with: openLibrary.restore(backup, subscriptions: subscriptions, mode: mode, parts: parts))
                 // What the profile's preferences are now.
                 autoPlayNext = defaults.object(forKey: "autoPlayNextEpisode") == nil || defaults.bool(forKey: "autoPlayNextEpisode")
                 precacheNext = defaults.object(forKey: "precacheNextEpisode") == nil || defaults.bool(forKey: "precacheNextEpisode")
-                precacheSize = defaults.object(forKey: "precacheNextMegabytes") == nil ? StreamPrecache.defaultMegabytes : max(1, defaults.integer(forKey: "precacheNextMegabytes"))
+                precacheMinutes = StreamPrecache.minutes(defaults)
                 precacheProgress = defaults.object(forKey: "precacheNextProgress") == nil ? StreamPrecache.defaultProgress : min(95, max(10, defaults.integer(forKey: "precacheNextProgress")))
                 guideAddresses = defaults.dictionary(forKey: "liveGuideAddresses") as? [String: String] ?? [:]
-                launchSection = AppSection(rawValue: defaults.string(forKey: "launchSection") ?? "")
+                launchSection = Self.savedLaunchSection(defaults.string(forKey: "launchSection"))
             } else {
                 let library = storedLibrary(target)
-                let next = library.restore(backup, subscriptions: BackupLibrary.savedSubscriptions(library.defaults), mode: mode)
+                let next = library.restore(backup, subscriptions: BackupLibrary.savedSubscriptions(library.defaults), mode: mode, parts: parts)
                 BackupLibrary.saveSubscriptions(next, to: library.defaults)
             }
         }
         refreshOtherProfileExtras()
         // The bookshelf and comics with where reading stopped (#2165), the app's rather than a profile's.
-        NovelStore.shared.restoreShelf(document.bookShelf, mode: mode)
-        MangaStore.shared.restoreShelf(favorites: document.comicFavorites, history: document.comicHistory, mode: mode)
-        report.books = document.bookShelf.count
-        report.comics = document.summary.comics
+        if parts.contains(.books) {
+            NovelStore.shared.restoreShelf(document.bookShelf, mode: mode)
+            report.books = document.bookShelf.count
+        }
+        // Comics are each profile's (#7714, #7700): the document's own are the main profile's, whichever is open.
+        let manga = MangaStore.shared
+        await manga.restore(document.mainComics, into: .main, mode: mode, parts: parts.intersection([.comics]), report: &report)
+        for (target, comics) in profileComics {
+            await manga.restore(comics, into: Profiles.shared.mangaStorage(for: target), mode: mode,
+                                parts: parts.intersection([.comics, .comicSources]), report: &report)
+        }
+        if parts.contains(.comics) { report.comics = document.summary.comics }
         await restoreSubscription()
-        await BackupSources.restore(document, mode: mode, report: &report)
+        await BackupSources.restore(document, mode: mode, report: &report, comics: manga.sources(of: .main))
         Diagnostics.shared.record(.info, "backup", "restored sources=\(report.sources) failed=\(report.failed.count)")
         return report
     }
@@ -1429,7 +1742,9 @@ import TVCore
         func web(_ address: String) -> Bool { ["http", "https"].contains(URL(string: address)?.scheme?.lowercased() ?? "") }
         var items = subscriptions.filter { web($0.address) }.map { SubscriptionList.Item(name: $0.name, address: $0.address) }
         items += NovelStore.shared.lists.map { SubscriptionList.Item(name: $0.name ?? "", address: $0.address.absoluteString) }
-        items += MangaStore.shared.repositories.map { SubscriptionList.Item(name: "", address: $0.absoluteString) }
+        items += MangaSources.shared.namedRepositories.map {
+            SubscriptionList.Item(name: $0.name ?? "", address: $0.address.absoluteString)
+        }
         items += lxSources.compactMap { source in source.origin.map { SubscriptionList.Item(name: source.info.name, address: $0.absoluteString) } }
         items += LivePlugins.shared.sources.map { SubscriptionList.Item(name: $0.name, address: $0.url.absoluteString) }
         var seen = Set<String>()
@@ -1460,7 +1775,8 @@ import TVCore
         let enabled = subscriptions.filter(\.enabled).compactMap { documents[$0.address] }
         // Only an explicitly enabled subscription may supply service metadata. Ignore the old automatic cache.
         CloudSources.current = enabled.first(where: CloudSources.accepts)
-        subscription = Subscription.merge(enabled)?.withCloudFiles().withLivePlugins()
+        // Sources under the viewer's own names (#7202), so every place that names one says it.
+        subscription = Subscription.merge(enabled)?.withCloudFiles().withLivePlugins().withAliases(sourceAliases)
         HostRedirects.shared.update(subscription?.hostRedirects ?? [])
         EncryptedDNS.shared.update(subscription?.dohProviders ?? [])
         refreshOtherProfileExtras()
@@ -1485,6 +1801,10 @@ import TVCore
             if let entry = playbackHistory.entries.first, let client = historyClient(entry) { PluginWarmUp.start(client) }
             #endif
         }
+    }
+    /// A source renamed here or on another device shows under its new name at once.
+    private func watchSourceAliases() {
+        sourceAliases.onUpdate = { [weak self] in self?.rebuildSubscription(resetting: false) }
     }
     private func refreshCloudFilesSources() {
         guard let subscription, subscription.sites.filter(\.isCloudFiles) != CloudFilesSource.sites() else { return }
@@ -1535,6 +1855,22 @@ import TVCore
         }
         let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
         playFile(cloud, in: CloudFilesFolder(drive: drive, id: file.folderID, name: file.folderName, files: [cloud]))
+        guard let channel = playing else { return }
+        let position = playbackHistory.entries.first { $0.context.episodeID == file.fileID && $0.context.episodeFlag == file.driveKey }?.position
+        Task { [weak self] in
+            guard let files = try? await CloudFiles.list(drive, folder: file.folderID), let self else { return }
+            if CloudFiles.isGone(file.fileID, from: files) { self.cloudFileGone(channel, name: file.fileName, stoppedAt: position) }
+        }
+    }
+
+    /// A saved Cloud Files file whose folder no longer holds it (#5464, #7767): the player is closed with a message
+    /// naming the file and where it stopped, in place of a generic playback error. Checked beside playback, from a
+    /// listing that runs anyway, so a file that is still there starts exactly as fast as before.
+    fileprivate func cloudFileGone(_ channel: Channel, name: String, stoppedAt position: Double?) {
+        guard playing == channel else { return }
+        Diagnostics.shared.record(.info, "files", "saved file gone from its folder")
+        playing = nil
+        error = CloudFiles.goneMessage(name, stoppedAt: position)
     }
 
     /// The Watch Now source row: pinned, then built-in, then the Telegram group, then the sources
@@ -1757,7 +2093,8 @@ import TVCore
 
     /// Playback past the chosen progress resolves the next episode — the queue and Next use it too, only
     /// earlier than the end of the episode — and begins fetching its beginning (`StreamPrecache`).
-    func precacheNextAhead(after channel: Channel, position: Double, duration: Double) {
+    /// `bytesPerSecond`: what the episode playing reads per second, which sizes the next one's prefix (`precacheMinutes`).
+    func precacheNextAhead(after channel: Channel, position: Double, duration: Double, bytesPerSecond: Double? = nil) {
         guard precacheNext, autoPlayNext, playing == channel, duration > 0,
               position >= duration * Double(precacheProgress) / 100,
               let catalog = catalog(for: channel), let next = nextEpisode(after: channel) else { return }
@@ -1780,7 +2117,7 @@ import TVCore
                     if nextAhead?.episode != next { nextAhead = (next, resolved, Date()) }
                 }
                 guard precacheNext else { return }
-                await StreamPrecache.shared.warm(resolved.url, headers: resolved.headers, megabytes: precacheSize)
+                await StreamPrecache.shared.warm(resolved.url, headers: resolved.headers, megabytes: StreamPrecache.megabytes(minutes: precacheMinutes, bytesPerSecond: bytesPerSecond))
                 Diagnostics.shared.record(.info, "catalog", "next episode precached at \(precacheProgress)% flag=\(next.flag)")
             } catch {
                 // `precacheFor` stays: a source that fails the next episode is asked again after `nextAheadLifetime` and
@@ -2056,11 +2393,16 @@ import TVCore
                 }
                 let resolved = try await client.playback(episode)
                 guard !Task.isCancelled, self.playing == channel else { return }
+                // Where it is now, not where it was when the source was tapped: resolving the other
+                // source can take twenty seconds, and the video played on meanwhile — resuming at the
+                // tapped position replayed those seconds. The tapped position is only a fallback.
+                let fresh = PlaybackSession.current?.currentSeconds
+                let resumeAt = fresh.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? position
                 // Where it was: the same episode goes on from there; a film or episode that only matched by its place starts over.
                 let sameNumber = current.flatMap { TMDBMatch.episodeNumber($0.name) } != nil || playingEpisodes.count <= 1
                 PlaybackSession.current?.saveHistory()
                 let next = self.catalogChannel(resolved, video: video, episode: episode, client: client,
-                                               resumePosition: sameNumber ? position : nil)
+                                               resumePosition: sameNumber ? resumeAt : nil)
                 if let scope = next.historyContext?.id {
                     let page = self.switchedSourceScopes[context.id] ?? context.id
                     if self.watchPageScopes.contains(page) || self.watchPageScopes.contains(context.id) {
@@ -2116,7 +2458,7 @@ import TVCore
     /// A watched episode of a listening source (#289) resumes in the music player. On an iPhone its watch page isn't
     /// opened first: the player covered it at once and left it behind, so the page flashed (#3407).
     func resumesInMusicPlayer(_ entry: PlaybackHistoryEntry, client: CatalogClient) -> Bool {
-        AudioSources.isCandidate(client.site) && !AudioSourceVerdicts(defaults: playbackDefaults).showsVideo(entry.context)
+        AudioSources.isCandidate(client.site, origin: client.origin) && !AudioSourceVerdicts(defaults: playbackDefaults).showsVideo(entry.context)
     }
 
     func resumeHistory(_ entry: PlaybackHistoryEntry) async {
@@ -2351,14 +2693,22 @@ extension Store {
     func nextFile(after channel: Channel) -> Channel? { file(1, from: channel) }
     func previousFile(before channel: Channel) -> Channel? { file(-1, from: channel) }
 
+    /// The Cloud Files folder `channel` is playing through, when it is one of its files: Previous and Next step
+    /// through it, and the player's 选集 lists it (#6320), as a saved show's episodes are listed.
+    func folder(for channel: Channel) -> CloudFilesFolder? {
+        guard let context = channel.historyContext, context.sourceKey == CloudFiles.sourceKey, let folder = filesFolder,
+              folder.drive.key == context.episodeFlag, folder.id == context.videoID,
+              folder.files.contains(where: { $0.id == context.episodeID }) else { return nil }
+        return folder
+    }
+
     /// The file `offset` places from the playing one in its folder, for the player's Previous and Next. A saved
     /// episode steps through the others saved from its show (#835, #820).
     private func file(_ offset: Int, from channel: Channel) -> Channel? {
         if channel.url.scheme == DownloadLibrary.scheme {
             return DownloadLibrary.shared.neighbor(of: channel.url, offset: offset).map(savedChannel)
         }
-        guard let context = channel.historyContext, context.sourceKey == CloudFiles.sourceKey, let folder = filesFolder,
-              folder.drive.key == context.episodeFlag, folder.id == context.videoID,
+        guard let context = channel.historyContext, let folder = folder(for: channel),
               let index = folder.files.firstIndex(where: { $0.id == context.episodeID }),
               folder.files.indices.contains(index + offset) else { return nil }
         return CloudFiles.channel(folder.files[index + offset], in: folder.drive, folder: folder.id, folderName: folder.name, subtitles: folder.subtitles)
@@ -2377,6 +2727,9 @@ extension Store {
         playing = channel
         Task { [weak self] in
             guard let files = try? await CloudFiles.list(drive, folder: context.videoID), let self, self.playing == channel else { return }
+            if CloudFiles.isGone(context.episodeID, from: files) {
+                return self.cloudFileGone(channel, name: context.episodeName, stoppedAt: entry.position)
+            }
             let kind = CloudFile.kind(of: context.episodeName)
             self.filesFolder = CloudFilesFolder(drive: drive, id: context.videoID, name: context.videoName,
                                                 files: files.filter { $0.kind == kind && drive.plays($0) },

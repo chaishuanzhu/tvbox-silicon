@@ -189,7 +189,8 @@ public enum SourceRuntime: Int, Comparable, Codable, Sendable {
 
 public struct Site: Identifiable, Codable, Hashable, Sendable {
     public let key: String
-    public let name: String
+    /// Its name: the subscription's, or the one the viewer gave it (`SourceAliases`, #7202).
+    public internal(set) var name: String
     public let type: Int
     public let api: String
     public let raw: [String: JSONValue]
@@ -197,6 +198,10 @@ public struct Site: Identifiable, Codable, Hashable, Sendable {
     public var provenance: SourceProvenance? = nil
     /// What a type 3 api that names no kind of file turned out to hold; see `Subscription.sniffingScripts`.
     public var detectedRuntime: SourceRuntime? = nil
+    /// The subscription's name for it, when the viewer gave it another (`Site.aliased`); nil otherwise.
+    public internal(set) var ownName: String? = nil
+    /// The viewer's note on it (`SourceAliases`).
+    public internal(set) var note: String? = nil
     public var id: String { key }
     public var native: Bool { (type == 1 || type == 4) && !missingAPI }
     /// Merged subscriptions sometimes carry entries with an empty api; they cannot run anywhere.
@@ -241,7 +246,7 @@ public struct Site: Identifiable, Codable, Hashable, Sendable {
             #endif
         }
         let path = api.lowercased()
-        if path.hasSuffix(".js") || path.contains(".js?") { return .javascript }
+        if path.hasSuffix(".js") || path.contains(".js?") || path.hasSuffix(".mjs") || path.contains(".mjs?") { return .javascript }
         // Yingxia private scripts (PrivateScript).
         if path.hasSuffix(".yxjs") || path.contains(".yxjs?") { return .javascript }
         if path.hasSuffix(".yxpy") || path.contains(".yxpy?") { return .python }
@@ -277,7 +282,10 @@ public struct Site: Identifiable, Codable, Hashable, Sendable {
             return L10n.text("Requires Android plugin")
         }
     }
-    public static func == (lhs: Site, rhs: Site) -> Bool { lhs.key == rhs.key && lhs.raw == rhs.raw }
+    /// The name and note count too: a source the viewer renamed must draw again.
+    public static func == (lhs: Site, rhs: Site) -> Bool {
+        lhs.key == rhs.key && lhs.name == rhs.name && lhs.note == rhs.note && lhs.raw == rhs.raw
+    }
     public func hash(into hasher: inout Hasher) { hasher.combine(key) }
 }
 
@@ -356,8 +364,30 @@ public struct Subscription: Codable, Sendable {
                 return live(v, address: address, name: item["name"]?.string)
             }
         }
-        guard !sites.isEmpty || !lives.isEmpty else { throw TVError.invalidConfiguration }
+        guard !sites.isEmpty || !lives.isEmpty else {
+            // A bare MacCMS API address (…/api.php/provide/vod) answers with its catalogue, not a
+            // configuration: no sites, no lives, just `class` and `list`. The runtime already speaks
+            // to such an endpoint as a type 1 source, so the address imports as one (#3441), as a
+            // bare playlist imports as its own subscription.
+            guard Self.isCMSResponse(raw) else { throw TVError.invalidConfiguration }
+            let name = origin.host() ?? origin.absoluteString
+            let site = Site(key: name, name: name, type: 1, api: origin.absoluteString,
+                            raw: ["key": .string(name), "name": .string(name), "type": .number(1),
+                                  "api": .string(origin.absoluteString)])
+            return Subscription(origin: origin, importedAt: Date(), sites: [site], lives: [], raw: [:])
+        }
         return Subscription(origin: origin, importedAt: Date(), sites: sites, lives: lives, raw: raw)
+    }
+
+    /// A MacCMS catalogue answer: a `class` list naming its categories (`type_id`/`type_name`) or a
+    /// `list` of titles (`vod_id`/`vod_name`). Both keys alone prove nothing — other JSON has them —
+    /// so an entry must carry the CMS fields.
+    static func isCMSResponse(_ raw: [String: JSONValue]) -> Bool {
+        func entries(_ key: String) -> [[String: JSONValue]] {
+            (raw[key]?.array ?? []).compactMap(\.object)
+        }
+        return entries("class").contains { $0["type_id"] != nil && $0["type_name"]?.string != nil }
+            || entries("list").contains { $0["vod_id"] != nil && $0["vod_name"]?.string != nil }
     }
     /// An M3U playlist, or a TXT one whose first channel line is a `group,#genre#` header or a `name,url`
     /// channel, with at least one channel. A malformed JSON configuration never qualifies. Decoded and

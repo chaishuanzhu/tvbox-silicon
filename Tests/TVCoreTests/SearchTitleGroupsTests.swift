@@ -91,6 +91,30 @@ private func groups(_ hits: [Hit]) -> [SearchTitleGroups.Group<Hit>] {
     #expect(VideoQualityHint.rank("720P") < VideoQualityHint.rank("1080P"))
 }
 
+@Test func qualityTiersFollowTheSortOrder() {
+    // 4K/2160P/UHD/HDR/DV > 1080P/蓝光/BD > 720P > the rest (#2841, #2181).
+    for text in ["X 4K", "X.2160p.WEB-DL", "X UHD", "X HDR", "X 1080P HDR10", "X DV", "杜比视界"] {
+        #expect(VideoQualityHint.tier(text) == 3, "\(text)")
+    }
+    for text in ["X 1080P", "X 蓝光", "X BD中字", "X.BluRay.x264", "X [BDRip]"] {
+        #expect(VideoQualityHint.tier(text) == 2, "\(text)")
+    }
+    #expect(VideoQualityHint.tier("X 720P") == 1)
+    for text in ["X", "更新至20集", "X 480P", "DVD", "Mask4K", "BDSM"] {
+        #expect(VideoQualityHint.tier(text) == 0, "\(text)")
+    }
+}
+
+@Test func qualitySortIsStableAndPrefersTheResultsOwnWords() {
+    struct R { let name: String; let source: String }
+    let items = [R(name: "A", source: "S"), R(name: "B 720P", source: "S"), R(name: "C", source: "玩偶|4K"),
+                 R(name: "D 1080P", source: "S"), R(name: "E 4K", source: "S"), R(name: "F", source: "S"),
+                 R(name: "G 1080P", source: "S")]
+    let sorted = VideoQualityHint.sorted(items, titles: { [$0.name] }, sources: { [$0.source] }).map(\.name)
+    // E says 4K itself, so it leads C, whose source only claims it; ties keep the order they came in.
+    #expect(sorted == ["E 4K", "C", "D 1080P", "G 1080P", "B 720P", "A", "F"])
+}
+
 @Test func aiRankingReadsTheReplyAndKeepsWhatItLeftOut() throws {
     let ids = ["1", "2", "3", "4"]
     let reply = "Sure!\n```json\n{\"order\": [\"3\", 1, \"3\", \"9\"], \"unrelated\": [\"4\", \"8\"]}\n```"
@@ -168,4 +192,28 @@ private struct ScriptedClient: AgentModelClient {
         let kept = TitleMatch.split(titles, keyword: keyword, title: { $0 }, memo: memo)
         #expect(kept.matching == plain.matching && kept.other == plain.other)
     }
+}
+
+@Test func exactTitlesAreTheWorkItself() {
+    #expect(SearchTitleGroups.isExact(title: "凡人修仙传", keyword: "凡人修仙传"))
+    // Bracketed notes, quality/language tags, a set-off year and script/punctuation differences still count.
+    #expect(SearchTitleGroups.isExact(title: "凡人修仙傳【4K高码】", keyword: "凡人修仙传"))
+    #expect(SearchTitleGroups.isExact(title: "凡人 修仙传 [国语]", keyword: "凡人修仙传"))
+    #expect(SearchTitleGroups.isExact(title: "欢迎来龙餐馆（2026）+高清版", keyword: "欢迎来龙餐馆"))
+    #expect(SearchTitleGroups.isExact(title: "Mission: Impossible", keyword: "mission impossible"))
+    // A season past the first, on either side, is still the work that was searched for.
+    #expect(SearchTitleGroups.isExact(title: "凡人修仙传 第二季", keyword: "凡人修仙传"))
+    #expect(SearchTitleGroups.isExact(title: "凡人修仙传", keyword: "凡人修仙传第二季"))
+    // A bare season number is a season too (#6510).
+    #expect(SearchTitleGroups.isExact(title: "喜人奇妙夜第三季", keyword: "喜人奇妙夜3"))
+    #expect(SearchTitleGroups.isExact(title: "喜人奇妙夜3", keyword: "喜人奇妙夜"))
+}
+
+@Test func looselyRelatedTitlesAreNotExact() {
+    #expect(!SearchTitleGroups.isExact(title: "凡人修仙传之仙界篇", keyword: "凡人修仙传"))
+    #expect(!SearchTitleGroups.isExact(title: "凡人", keyword: "凡人修仙传"))
+    // An alias or another language's name is not exact, however right the copy is.
+    #expect(!SearchTitleGroups.isExact(title: "Avengers: Endgame", keyword: "复仇者联盟4"))
+    #expect(!SearchTitleGroups.isExact(title: "完全不同", keyword: "凡人修仙传"))
+    #expect(!SearchTitleGroups.isExact(title: "凡人修仙传", keyword: ""))
 }

@@ -23,7 +23,44 @@ public struct MangaInstalledSource: Codable, Hashable, Sendable, Identifiable {
     public var id: String { key }
 }
 
+/// A comic source list the viewer subscribed to, with the name they gave it (#3501), as a book source
+/// list keeps its name (#1099). On disk a nameless one stays the bare address older builds wrote, so
+/// their files — and backups — still read, and a downgrade loses only the names.
+public struct MangaRepository: Codable, Hashable, Sendable, Identifiable {
+    public var address: URL
+    public var name: String?
+    public var id: URL { address }
+
+    public init(address: URL, name: String? = nil) { self.address = address; self.name = name }
+
+    private enum CodingKeys: String, CodingKey { case address, name }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(), let address = try? single.decode(URL.self) {
+            self.init(address: address)
+            return
+        }
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(address: try box.decode(URL.self, forKey: .address),
+                  name: try box.decodeIfPresent(String.self, forKey: .name))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        guard let name else {
+            var single = encoder.singleValueContainer()
+            try single.encode(address)
+            return
+        }
+        var box = encoder.container(keyedBy: CodingKeys.self)
+        try box.encode(address, forKey: .address)
+        try box.encode(name, forKey: .name)
+    }
+}
+
 /// Installed Venera comic sources and the repositories they come from, kept in Application Support.
+///
+/// Each profile has its own (#7700, #7714): `shared` is the open profile's, and `open(root:)` moves it to another
+/// profile's folder when the profile changes (`MangaProfileStorage`). The main profile's stay where they always were.
 public final class MangaSources: @unchecked Sendable {
     public static let shared = MangaSources()
     /// Venera's own repository, which the Add Repository page offers (never added on its own).
@@ -34,21 +71,71 @@ public final class MangaSources: @unchecked Sendable {
 
     let lock = NSLock()
     var list: [MangaInstalledSource]
-    var repositoryList: [URL]
-    let root: URL
+    var repositoryList: [MangaRepository]
+    /// Apart from `lock`: `save()` reads it while holding that one.
+    private let rootLock = NSLock()
+    private var openRoot: URL
+    /// The open profile's comic folder (`MangaProfileStorage.root`).
+    public var root: URL { rootLock.withLock { openRoot } }
     var folder: URL { root.appendingPathComponent("Sources", isDirectory: true) }
     private var listFile: URL { root.appendingPathComponent("sources.json") }
     private var repositoriesFile: URL { root.appendingPathComponent("repositories.json") }
 
-    /// `root` is the comic section's folder; tests pass their own.
-    init(root: URL = MangaLibrary.root) {
-        self.root = root
-        list = (try? JSONDecoder().decode([MangaInstalledSource].self, from: Data(contentsOf: root.appendingPathComponent("sources.json")))) ?? []
-        repositoryList = (try? JSONDecoder().decode([URL].self, from: Data(contentsOf: root.appendingPathComponent("repositories.json")))) ?? []
+    /// `root` is a profile's comic folder (`MangaProfileStorage.root`); tests pass their own.
+    public init(root: URL = MangaLibrary.root) {
+        openRoot = root
+        list = Self.savedSources(in: root)
+        repositoryList = Self.savedRepositories(in: root)
+    }
+
+    /// The sources a comic folder lists, as `save()` wrote them.
+    static func savedSources(in root: URL) -> [MangaInstalledSource] {
+        (try? JSONDecoder().decode([MangaInstalledSource].self, from: Data(contentsOf: root.appendingPathComponent("sources.json")))) ?? []
+    }
+
+    static func savedRepositories(in root: URL) -> [MangaRepository] {
+        (try? JSONDecoder().decode([MangaRepository].self, from: Data(contentsOf: root.appendingPathComponent("repositories.json")))) ?? []
+    }
+
+    /// Shows another profile's sources and source lists from now on (#7700): what this one installed stays in its own
+    /// folder, so a source added in one profile is never listed in another.
+    public func open(root: URL) {
+        guard root.standardizedFileURL != self.root.standardizedFileURL else { return }
+        let sources = Self.savedSources(in: root), repositories = Self.savedRepositories(in: root)
+        lock.withLock {
+            rootLock.withLock { openRoot = root }
+            list = sources
+            repositoryList = repositories
+        }
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.changed, object: nil) }
+    }
+
+    /// Every profile's comic folder (`MangaProfileStorage.root`). A source's own data (its settings and sign-in,
+    /// `MangaSourceData`) is kept by its key for the whole device, so removing the source from one profile leaves that
+    /// data while another profile still has the source (#7700). Set by the app; tests and the probe have one profile.
+    @MainActor public static var profileRoots: @MainActor () -> [URL] = { [] }
+
+    /// Whether a profile other than this list's has the source installed.
+    @MainActor func installedElsewhere(_ key: String) -> Bool {
+        let mine = root.standardizedFileURL
+        return Self.profileRoots().contains { other in
+            other.standardizedFileURL != mine && Self.savedSources(in: other).contains { $0.key == key }
+        }
+    }
+
+    /// Drops a removed source's own data unless another profile still has the source.
+    @MainActor func forgetData(_ key: String) {
+        guard !installedElsewhere(key) else { return }
+        MangaSourceData.shared.remove(key)
     }
 
     public var installed: [MangaInstalledSource] { lock.withLock { list } }
-    public var repositories: [URL] { lock.withLock { repositoryList } }
+    public var repositories: [URL] { lock.withLock { repositoryList.map(\.address) } }
+    /// The repositories with the names the viewer gave them (#3501).
+    public var namedRepositories: [MangaRepository] { lock.withLock { repositoryList } }
+    public func repositoryName(_ url: URL) -> String? {
+        lock.withLock { repositoryList.first { $0.address == url }?.name }
+    }
     public func installed(_ key: String) -> MangaInstalledSource? { lock.withLock { list.first { $0.key == key } } }
 
     func code(_ key: String) throws -> String {
@@ -63,6 +150,8 @@ public final class MangaSources: @unchecked Sendable {
         if let code = try? code(key) { return code }
         guard let origin = installed(key)?.origin else { return try code(key) }
         let (data, _) = try await HTTPClient().get(origin)
+        // Kept as the script, a web page would be all this device ever ran for the source.
+        try PluginDownloads.refuseWebPageScript(data)
         let code = String(decoding: data, as: UTF8.self)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try data.write(to: file(key), options: .atomic)
@@ -82,13 +171,27 @@ public final class MangaSources: @unchecked Sendable {
 
     // MARK: Repositories
 
-    public func addRepository(_ url: URL) {
+    /// Adds a repository, or renames the one already there when `name` gives another; added again
+    /// without a name, it keeps the name the viewer gave it, as a book source list does (#3501, #1099).
+    public func addRepository(_ url: URL, name: String? = nil) {
         lock.withLock {
-            guard !repositoryList.contains(url) else { return }
-            repositoryList.append(url); save()
+            if let index = repositoryList.firstIndex(where: { $0.address == url }) {
+                guard let cleaned = Self.cleaned(name), repositoryList[index].name != cleaned else { return }
+                repositoryList[index].name = cleaned
+            } else {
+                repositoryList.append(MangaRepository(address: url, name: Self.cleaned(name)))
+            }
+            save()
         }
     }
-    public func removeRepository(_ url: URL) { lock.withLock { repositoryList.removeAll { $0 == url }; save() } }
+    public func removeRepository(_ url: URL) {
+        lock.withLock { repositoryList.removeAll { $0.address == url }; save() }
+    }
+
+    private static func cleaned(_ name: String?) -> String? {
+        guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
 
     /// How many sources a Venera source list holds, or nil when the data isn't one: a JSON array whose
     /// items name a script (`fileName` or a `.js` url) and a `key`.
@@ -123,6 +226,7 @@ public final class MangaSources: @unchecked Sendable {
     @discardableResult
     public func install(from address: URL) async throws -> MangaInstalledSource {
         let (data, _) = try await HTTPClient().get(address)
+        try PluginDownloads.refuseWebPageScript(data)
         return try await install(code: String(decoding: data, as: UTF8.self), origin: address)
     }
 
@@ -148,7 +252,7 @@ public final class MangaSources: @unchecked Sendable {
             save()
         }
         try? FileManager.default.removeItem(at: file(key))
-        MangaSourceData.shared.remove(key)
+        await forgetData(key)
         await MangaRuntime.shared.reset(key)
     }
 

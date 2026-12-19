@@ -39,11 +39,15 @@ actor PluginDownloads {
     /// A script never starts with a tag, so one that does is the host's home or 404 page: some hosts answer every
     /// missing path with it. The script runtime would only say "SyntaxError: invalid syntax (<digest>.py, line 1)".
     static func refuseWebPageScript(_ data: Data) throws {
-        let start = String(decoding: data.prefix(64), as: UTF8.self)
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).lowercased()
-        if start.hasPrefix("<!doctype") || start.hasPrefix("<html") {
+        if isWebPage(data) {
             throw TVError.unsupported(L10n.text("The plugin download returned a web page instead of a plugin. Its host may be offline."))
         }
+    }
+
+    static func isWebPage(_ data: Data) -> Bool {
+        let start = String(decoding: data.prefix(64), as: UTF8.self)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).lowercased()
+        return start.hasPrefix("<!doctype") || start.hasPrefix("<html")
     }
 
     func data(at url: URL, http: HTTPClient, progress: Update? = nil) async throws -> Data {
@@ -138,6 +142,20 @@ actor PluginDownloads {
         for file in files where file.pathExtension == "bin" && !kept.contains(file.deletingPathExtension().lastPathComponent) { try? FileManager.default.removeItem(at: file) }
     }
     private var revalidating: Set<URL> = []
+
+    /// The space the stored packages take (`PluginCache`).
+    func diskBytes() -> Int64 {
+        guard let directory else { return 0 }
+        return PluginCache.allocatedBytes(in: directory)
+    }
+
+    /// Deletes the stored packages (`PluginCache`). No plugin runs from these files: the hosts copy what they are given.
+    /// Those in memory stay for their few minutes; each comes down again once they lapse. On the actor, so no save is
+    /// half written when the files go.
+    func clearDisk() {
+        guard let directory, let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for file in files { try? FileManager.default.removeItem(at: file) }
+    }
     /// Whether a copy whose MD5 is `md5` is the plugin at `url`: no MD5 is declared for it, the copy matches, or a fresh
     /// download didn't match the declared one either (`DeclaredChecksums`).
     private func current(_ md5: String, of url: URL, declared: String?, mismatch: String? = nil) -> Bool {

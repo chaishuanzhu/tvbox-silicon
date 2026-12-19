@@ -92,12 +92,12 @@ class URLSearchParams {
         else if (Array.isArray(init)) this._list = init.map(([k, v]) => [String(k), String(v)]);
         else if (init) for (const key of Object.keys(init)) this._list.push([key, String(init[key])]);
     }
-    append(key, value) { this._list.push([String(key), String(value)]); }
-    delete(key) { this._list = this._list.filter(([k]) => k !== key); }
+    append(key, value) { this._list.push([String(key), String(value)]); this._onchange?.(); }
+    delete(key) { this._list = this._list.filter(([k]) => k !== key); this._onchange?.(); }
     get(key) { const found = this._list.find(([k]) => k === key); return found ? found[1] : null; }
     getAll(key) { return this._list.filter(([k]) => k === key).map(([, v]) => v); }
     has(key) { return this._list.some(([k]) => k === key); }
-    set(key, value) { const at = this._list.findIndex(([k]) => k === key); this.delete(key); this._list.splice(at < 0 ? this._list.length : at, 0, [String(key), String(value)]); }
+    set(key, value) { const at = this._list.findIndex(([k]) => k === key); this.delete(key); this._list.splice(at < 0 ? this._list.length : at, 0, [String(key), String(value)]); this._onchange?.(); }
     forEach(callback, self) { for (const [k, v] of this._list) callback.call(self, v, k, this); }
     keys() { return this._list.map(([k]) => k)[Symbol.iterator](); }
     values() { return this._list.map(([, v]) => v)[Symbol.iterator](); }
@@ -105,26 +105,108 @@ class URLSearchParams {
     [Symbol.iterator]() { return this.entries(); }
     toString() { return this._list.map(([k, v]) => formEncode(k) + '=' + formEncode(v)).join('&'); }
 }
+const parseURL = (href, base) => JSON.parse(host('url', JSON.stringify({ href: String(href), base: base == null ? null : String(base) })));
+// Like a real URL: setting a part rewrites href and the parts that follow from it, and so does editing searchParams.
 class URL {
     constructor(href, base) {
-        const parts = JSON.parse(host('url', JSON.stringify({ href: String(href), base: base == null ? null : String(base) })));
-        Object.assign(this, parts);
-        this.searchParams = new URLSearchParams(this.search);
+        const parts = parseURL(href, base), params = new URLSearchParams(parts.search);
+        Object.defineProperty(this, '_parts', { value: parts });
+        Object.defineProperty(this, 'searchParams', { value: params, enumerable: true });
+        params._onchange = () => {
+            const query = params.toString();
+            parts.search = query ? '?' + query : '';
+            parts.href = this._head() + parts.search + parts.hash;
+        };
     }
+    // Everything before the query. An address without a host (data:, assets:) has no parts to put it together from.
+    _head(p = this._parts) {
+        if (!p.hostname) return p.href.slice(0, p.href.length - p.hash.length).split('?')[0];
+        const signIn = p.username ? p.username + (p.password ? ':' + p.password : '') + '@' : '';
+        return `${p.protocol}//${signIn}${p.hostname}${p.port ? ':' + p.port : ''}${p.pathname}`;
+    }
+    _change(changes) {
+        const next = { ...this._parts, ...changes };
+        this._take(parseURL(this._head({ ...next, href: this._parts.href, hash: this._parts.hash }) + next.search + next.hash));
+    }
+    _take(parts) {
+        Object.assign(this._parts, parts);
+        this.searchParams._list = new URLSearchParams(parts.search)._list;
+    }
+    get href() { return this._parts.href; }
+    set href(value) { this._take(parseURL(value)); }
+    get origin() { return this._parts.origin; }
     toString() { return this.href; }
     toJSON() { return this.href; }
+}
+const led = mark => value => value && value !== mark ? (value.startsWith(mark) ? value : mark + value) : '';
+for (const [name, read] of Object.entries({
+    protocol: value => ({ protocol: value.replace(/:.*$/s, '') + ':' }),
+    username: value => ({ username: encodeURIComponent(value) }),
+    password: value => ({ password: encodeURIComponent(value) }),
+    host: value => { const [, hostname, port] = /^([^:\/?#]+|\[[^\]]*\])(?::(\d*))?/.exec(value) ?? []; return hostname ? { hostname, ...(port === undefined ? {} : { port }) } : {}; },
+    hostname: value => { const hostname = /^([^:\/?#]+|\[[^\]]*\])(?:$|[\/?#])/.exec(value)?.[1]; return hostname ? { hostname } : {}; },
+    port: value => value === '' ? { port: '' } : /^\d/.test(value) ? { port: String(parseInt(value, 10)) } : {},
+    pathname: value => ({ pathname: (value.startsWith('/') ? value : '/' + value).replace(/\?/g, '%3F').replace(/#/g, '%23') }),
+    search: value => ({ search: led('?')(value).replace(/#/g, '%23') }),
+    hash: value => ({ hash: led('#')(value) }),
+})) {
+    Object.defineProperty(URL.prototype, name, {
+        get() { return this._parts[name]; },
+        // A part that makes no address is ignored, as in a browser.
+        set(value) { try { this._change(read(String(value))); } catch {} },
+    });
 }
 
 // --- Network and storage --------------------------------------------------------------------
 let lastFailure;
 function remoteError(remote, status, message) { return Object.assign(new Error(message), { remote, status }); }
-function request(address, options = {}) {
-    const headers = { ...(options.headers || options.header || {}) };
-    let body = options.body;
-    if (options.data != null) {
-        if (options.postType === 'json') { body = JSON.stringify(options.data); headers['Content-Type'] ||= 'application/json'; }
-        else { body = new URLSearchParams(options.data).toString(); headers['Content-Type'] ||= 'application/x-www-form-urlencoded'; }
+// The viewer's cookies (Source Variables › Cookies, SourceCookies.swift), which each call brings in its `drives` under
+// '@cookies': a JSON list of [domain, name, value], a site before its subdomains. Sent with every request to the site or
+// a subdomain, in place of a cookie of the same name the request names itself. Mirrored in Runtime/ScriptHost/host.mjs and PythonHost/host.py.
+let siteCookies = [];
+// `given` without the cookies, which `ENV` doesn't show; the cookies are kept for this call's requests.
+function takeCookies(given) {
+    const rest = given && typeof given === 'object' ? { ...given } : {};
+    try { siteCookies = typeof rest['@cookies'] === 'string' ? JSON.parse(rest['@cookies']).filter(item => Array.isArray(item) && item.length === 3) : []; } catch { siteCookies = []; }
+    delete rest['@cookies'];
+    return rest;
+}
+function withSiteCookies(address, headers) {
+    if (!siteCookies.length) return headers;
+    const host = (/^[a-z][a-z0-9+.-]*:\/\/(?:[^@\/?#]*@)?([^:\/?#]*)/i.exec(String(address))?.[1] || '').toLowerCase();
+    const mine = new Map();
+    for (const [domain, name, value] of siteCookies) if (host && (host === domain || host.endsWith('.' + domain))) mine.set(String(name), String(value));
+    if (!mine.size) return headers;
+    const field = Object.keys(headers).find(key => key.toLowerCase() === 'cookie');
+    const own = field == null ? [] : String(headers[field]).split(';').map(part => part.trim())
+        .filter(part => part && !mine.has(part.split('=')[0].trim()));
+    if (field != null) delete headers[field];
+    headers.Cookie = [...own, ...[...mine].map(([name, value]) => `${name}=${value}`)].join('; ');
+    return headers;
+}
+// `data` as a request body: in the format `postType` names (json, form, form-data), else in the one the request's own
+// Content-Type names, else as a form. Text a script already wrote in that format goes as it is. Mirrored in Runtime/ScriptHost/host.mjs.
+function dataBody(data, postType, headers) {
+    const name = Object.keys(headers).find(key => key.toLowerCase() === 'content-type') ?? 'Content-Type';
+    const declared = String(headers[name] || '').toLowerCase();
+    const kind = postType || (/^[^;]*[/+]json\b/.test(declared) ? 'json' : declared.startsWith('multipart/form-data') ? 'form-data' : 'form');
+    if (!postType && kind !== 'form' && typeof data === 'string') return data;
+    if (kind === 'json') { headers[name] ||= 'application/json'; return JSON.stringify(data); }
+    if (kind === 'form-data') {
+        const boundary = '----YingxiaFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+        headers[name] = 'multipart/form-data; boundary=' + boundary;
+        const quoted = key => key.replace(/\r?\n|\r/g, '%0D%0A').replace(/"/g, '%22');
+        return [...new URLSearchParams(data)].map(([key, value]) =>
+            `--${boundary}\r\nContent-Disposition: form-data; name="${quoted(key)}"\r\n\r\n${value}\r\n`).join('') + `--${boundary}--\r\n`;
     }
+    headers[name] ||= 'application/x-www-form-urlencoded';
+    return new URLSearchParams(data).toString();
+}
+function request(address, options = {}) {
+    const headers = options.cookies === false ? { ...(options.headers || options.header || {}) }
+        : withSiteCookies(address, { ...(options.headers || options.header || {}) });
+    let body = options.body;
+    if (options.data != null) body = dataBody(options.data, options.postType, headers);
     const payload = { url: String(address), method: String(options.method || 'GET').toUpperCase(), headers,
         body: body == null ? null : String(body), bodyBase64: options.bodyBase64 == null ? null : String(options.bodyBase64),
         timeout: Number(options.timeout || 20000),
@@ -161,7 +243,9 @@ const local = {
 // and the app asks the viewer whether this subscription may read that drive. `set` hands a renewed sign-in back. Any
 // other key is the source's own value, kept like `local`. Mirrored in host.mjs and NodeHost/worker.mjs.
 const driveKeys = new Set(['quark_cookie', 'quark_service_ticket', 'uc_cookie', 'uc_token', 'ali_token', 'baidu_cookie',
-    'pan115_cookie', 'tianyi_token', 'pan123_token', 'yun139_authorization']);
+    'pan115_cookie', 'tianyi_token', 'pan123_token', 'yun139_authorization',
+    // The viewer's Yingxia account (read-only), under its own question.
+    'yingxia_tier', 'yingxia_points', 'yingxia_telegram_id', 'yingxia_skus']);
 let drives = {}, driveRequests = new Set(), driveUpdates = {};
 const ENV = Object.freeze({
     get(key, fallback = '') {
@@ -200,6 +284,34 @@ function addTimer(callback, delay, args, repeat) {
     return id;
 }
 
+// --- Local proxy, as FongMi's getProxy() -----------------------------------------------------
+// Addresses a spider hands out under `getProxy()` (an encrypted site's posters, say) come back to its `proxy(params)`:
+// the app passes them to this source (SpiderProxy.swift) when a picture is shown. Nothing listens on the port.
+// Mirrored in host.mjs.
+const proxyPort = 9978;
+let proxyKey = '';
+const proxyAddress = () => `http://127.0.0.1:${proxyPort}/proxy?do=js` + (proxyKey ? '&siteKey=' + encodeURIComponent(proxyKey) : '');
+// `proxy(params)`'s answer, `[status, mime, body, headers?, base64?]` as FongMi takes it, as the app reads it: the body
+// as base64, and where a redirect goes. A body is text (base64 with a 1 in fifth place), bytes, or a list of bytes.
+function proxyAnswer(result) {
+    if (typeof result === 'string') result = JSON.parse(result);
+    const [status, mime, body, headers, encoded] = Array.isArray(result) ? result : [];
+    let bytes;
+    if (body == null) bytes = new Uint8Array(0);
+    else if (typeof body === 'string') {
+        bytes = encoded === 1 || encoded === true || encoded === '1' ? base64ToBytes(body.replace(/^data:[^,]*;base64,/i, '')) : utf8Encode(body);
+    } else if (Object.prototype.toString.call(body) === '[object ArrayBuffer]') bytes = new Uint8Array(body);
+    else if (ArrayBuffer.isView(body)) bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    else if (Array.isArray(body)) bytes = Uint8Array.from(body, value => Number(value) & 255);
+    else bytes = utf8Encode(JSON.stringify(body));
+    let fields = headers;
+    if (typeof fields === 'string') { try { fields = JSON.parse(fields); } catch { fields = {}; } }
+    const location = fields && typeof fields === 'object' ? Object.entries(fields).find(([name]) => name.toLowerCase() === 'location')?.[1] : undefined;
+    const answer = { status: Number(status) || 404, mime: String(mime || ''), body: bytesToBase64(bytes) };
+    if (location) answer.location = String(location);
+    return answer;
+}
+
 const log = (...values) => { host('log', values.map(v => typeof v === 'string' ? v : (() => { try { return JSON.stringify(v); } catch { return String(v); } })()).join(' ')); };
 Object.assign(globalThis, {
     console: { log, info: log, warn: log, error: log, debug: log }, print: log, log,
@@ -219,7 +331,7 @@ Object.assign(globalThis, {
     nativeCrypto: request => JSON.parse(host('crypto', JSON.stringify(request))),
     gzip: text => bytesToBase64(globalThis.pako.gzip(utf8Encode(text))),
     ungzip: text => decodeBytes(globalThis.pako.ungzip(base64ToBytes(text))),
-    getProxy: () => 'http://127.0.0.1:-1/proxy?do=js', getPort: () => -1,
+    getProxy: () => proxyAddress(), getPort: () => proxyPort,
     s2t: text => text, t2s: text => text
 });
 
@@ -245,8 +357,12 @@ globalThis.pdfa = function (html, expression) {
     const { $, node } = selectNodes(html, expression, false);
     return node.toArray().map(element => $.html(element));
 };
+// An address, as TVBox's pd: nothing found is an empty string, not the page's own address, and a style gives the
+// picture in its url(...). Mirrored in host.mjs.
 globalThis.pd = function (html, expression, base) {
-    const value = globalThis.pdfh(html, expression);
+    let value = globalThis.pdfh(html, expression);
+    if (/(^|&&)\s*style$/i.test(expression)) value = /url\(\s*(["']?)(.*?)\1\s*\)/is.exec(value)?.[2] ?? '';
+    if (!value) return '';
     try { return new URL(value, base).href; } catch { return value; }
 };
 
@@ -275,7 +391,8 @@ globalThis.__tvbox = {
         return next < 0 ? -1 : Math.max(0, next);
     },
     async init(input) {
-        if (input.drives && typeof input.drives === 'object') drives = input.drives;
+        if (input.drives && typeof input.drives === 'object') drives = takeCookies(input.drives);
+        proxyKey = String(input.key || '');
         try {
             const namespace = await import(input.api);
             spider = globalThis.__JS_SPIDER__;
@@ -291,12 +408,19 @@ globalThis.__tvbox = {
     },
     // `given`: the drive sign-ins this call may read through `ENV`.
     async call(params, given) {
-        drives = given && typeof given === 'object' ? given : {};
+        drives = takeCookies(given);
         return withDriveReport(await this.answer(params));
     },
     async answer(params) {
         try {
             lastFailure = undefined;
+            // An address the spider handed out under `getProxy()`, as its query (SpiderProxy.swift).
+            if ('proxy' in params) {
+                if (typeof spider?.proxy !== 'function') throw new Error('The script does not implement proxy');
+                const query = {};
+                for (const [name, value] of new URLSearchParams(params.proxy)) query[name] = value;
+                return { result: JSON.stringify(proxyAnswer(await spider.proxy(query))) };
+            }
             let method, args;
             if ('play' in params) { method = 'play'; args = [params.flag || '', params.play, []]; }
             // Yingxia extension: a source that takes a sign-in answers `account(request, input)` (SourceAccount.swift).
@@ -305,7 +429,12 @@ globalThis.__tvbox = {
             else if ('wd' in params) { method = 'search'; args = [params.wd, false, params.pg || '1']; }
             else if ('t' in params) { method = 'category'; args = [params.t, params.pg || '1', true, params.filters ? JSON.parse(params.filters) : {}]; }
             else { method = 'home'; args = [true]; }
-            if (typeof spider?.[method] !== 'function') throw new Error(`The script does not implement ${method}`);
+            if (typeof spider?.[method] !== 'function') {
+                // A spider without `search` has nothing to find there, as on FongMi and in CatVod's Spider, whose searchContent
+                // returns nothing by default. Thrown, it made every global search list the source as failed and report it.
+                if (method === 'search') return { result: JSON.stringify({ list: [] }) };
+                throw new Error(`The script does not implement ${method}`);
+            }
             let result = await spider[method](...args);
             if (result == null || result === '') {
                 if (lastFailure) throw lastFailure;
@@ -313,9 +442,15 @@ globalThis.__tvbox = {
             }
             if (method === 'home' && typeof spider.homeVod === 'function') {
                 const home = typeof result === 'string' ? JSON.parse(result) : result;
-                const raw = await spider.homeVod();
-                const videos = typeof raw === 'string' && raw ? JSON.parse(raw) : raw;
-                if (videos?.list?.length) home.list = videos.list;
+                // Recommendations are optional: when only they fail, the home page keeps its categories.
+                try {
+                    const raw = await spider.homeVod();
+                    const videos = typeof raw === 'string' && raw ? JSON.parse(raw) : raw;
+                    if (videos?.list?.length) home.list = videos.list;
+                } catch (error) {
+                    if (!home?.class?.length && !home?.list?.length) throw error;
+                    log('warn', `homeVod failed: ${error?.message ?? error}`);
+                }
                 result = home;
             }
             return { result: typeof result === 'string' ? result : JSON.stringify(result) };

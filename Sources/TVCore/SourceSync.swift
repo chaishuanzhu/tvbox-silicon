@@ -165,6 +165,7 @@ public struct SyncedMusicExtension: Codable, Equatable, Sendable {
     public var version: String
     public var author: String
     public var functions: [String]
+    public var format: MusicExtension.Format? = nil
     public var origin: URL?
     public var enabled: Bool
     public var added: Date
@@ -186,7 +187,7 @@ extension MusicExtensionLibrary {
             guard values[key] == nil else { continue }
             let origin = SourceSync.fetchable(item.origin)
             let script = origin != nil ? nil : SourceSync.take(SourceSync.scriptFile(file(item.id)), used: &used, budget: SourceSync.extensionScriptBudget)
-            values[key] = SyncedMusicExtension(name: item.name, summary: item.summary, version: item.version, author: item.author, functions: item.functions,
+            values[key] = SyncedMusicExtension(name: item.name, summary: item.summary, version: item.version, author: item.author, functions: item.functions, format: item.format,
                                                origin: origin, enabled: item.enabled, added: item.added, rank: rank, script: script)
         }
         return values
@@ -203,12 +204,13 @@ extension MusicExtensionLibrary {
             for synced in SourceSync.ordered(items, rank: \.rank) {
                 let value = synced.value
                 var item = mine[synced.id] ?? MusicExtension(id: SourceSync.localID(for: synced.id), name: value.name)
-                if mine[synced.id] != nil, item.version != value.version || item.functions != value.functions {
+                if mine[synced.id] != nil, item.version != value.version || item.functions != value.functions || item.format != value.format {
                     restart.insert(item.id)
                     if value.origin != nil { refetch.insert(item.id) }
                 }
                 if item.enabled, !value.enabled { restart.insert(item.id) }
                 item.name = value.name; item.summary = value.summary; item.version = value.version; item.author = value.author
+                item.format = value.format
                 item.functions = value.functions; item.origin = value.origin; item.enabled = value.enabled; item.added = value.added
                 if let checksum = SourceSync.checksum(in: synced.id) { item.checksum = checksum }
                 if let script = value.script { scripts[item.id] = script }
@@ -225,6 +227,54 @@ extension MusicExtensionLibrary {
         for (id, script) in scripts where SourceSync.write(script, to: file(id)) { restart.insert(id) }
         let closing = restart.union(removed)
         if !closing.isEmpty { Task { for id in closing { await MusicExtensionRuntime.shared.close(id) } } }
+    }
+
+    /// Each extension's Allow answer for Source Variables and cookies (`MusicExtensionAccess`, #7304) under the
+    /// extension's own sync key, so it travels with the extension: its own ledger, apart from "musicExtensions", which
+    /// older builds read and write whole. An answer that arrived before its extension is kept aside and travels on
+    /// unchanged; the extension takes it when it arrives (here, on the next flush). The answer of an extension another
+    /// device removed (gone from here in the merge just before) is forgotten here too.
+    @MainActor public func accessSyncValues(_ access: MusicExtensionAccess = .shared) -> [String: Bool] {
+        claimPendingAccess(access)
+        let ids = Set(extensions.map(\.id))
+        let orphans = access.answers().keys.filter { !ids.contains($0) }
+        if !orphans.isEmpty { access.adopt(Dictionary(uniqueKeysWithValues: orphans.map { ($0, Bool?.none) }), pending: access.pendingAnswers()) }
+        let answers = access.answers()
+        var values: [String: Bool] = [:], local = Set<String>()
+        for item in extensions {
+            let key = syncKey(item)
+            local.insert(key)
+            if values[key] == nil, let answer = answers[item.id] { values[key] = answer }
+        }
+        for (key, answer) in access.pendingAnswers() where !local.contains(key) { values[key] = answer }
+        return values
+    }
+
+    /// The answers merged with other devices': an extension here takes its key's answer, or forgets its own when
+    /// another device forgot it (Ask First, or the extension removed); the rest wait for their extension.
+    @MainActor public func adoptAccess(_ items: [CloudSyncItem<Bool>], access: MusicExtensionAccess = .shared) {
+        let synced = Dictionary(items.map { ($0.id, $0.value) }, uniquingKeysWith: { first, _ in first })
+        let answers = access.answers()
+        var changes: [String: Bool?] = [:], local = Set<String>()
+        for item in extensions {
+            let key = syncKey(item)
+            local.insert(key)
+            if answers[item.id] != synced[key] { changes[item.id] = .some(synced[key]) }
+        }
+        access.adopt(changes, pending: synced.filter { !local.contains($0.key) })
+    }
+
+    /// An extension added since an answer for it arrived takes that answer, unless it was answered here meanwhile.
+    @MainActor private func claimPendingAccess(_ access: MusicExtensionAccess) {
+        var pending = access.pendingAnswers()
+        guard !pending.isEmpty else { return }
+        let answers = access.answers(), before = pending
+        var changes: [String: Bool?] = [:]
+        for item in extensions {
+            guard let answer = pending.removeValue(forKey: syncKey(item)) else { continue }
+            if answers[item.id] == nil { changes[item.id] = .some(answer) }
+        }
+        if pending != before { access.adopt(changes, pending: pending) }
     }
 }
 
@@ -281,22 +331,64 @@ extension MangaSources {
         }
         for key in removed {
             try? FileManager.default.removeItem(at: file(key))
-            if self === Self.shared { MangaSourceData.shared.remove(key) }
+            if self === Self.shared { forgetData(key) }
         }
         let resetting = reset.union(removed)
         if !resetting.isEmpty { Task { for key in resetting { await MangaRuntime.shared.reset(key) } } }
     }
 
-    /// The repositories by address, with their places.
-    public var syncRepositories: [String: Int] { CloudSync.ranks(repositories.map(\.absoluteString)) }
+    /// The repositories by address, with their names and places (#3501), as book source lists sync.
+    public var syncRepositories: [String: SyncedMangaRepository] {
+        var values: [String: SyncedMangaRepository] = [:]
+        for repository in namedRepositories where values[repository.address.absoluteString] == nil {
+            values[repository.address.absoluteString] = SyncedMangaRepository(name: repository.name, rank: values.count)
+        }
+        return values
+    }
 
-    public func adoptRepositories(_ items: [CloudSyncItem<Int>]) {
-        let next = CloudSync.ordered(items).compactMap(URL.init(string:))
+    public func adoptRepositories(_ items: [CloudSyncItem<SyncedMangaRepository>]) {
+        let next = SourceSync.ordered(items, rank: \.rank).compactMap { item in
+            URL(string: item.id).map { MangaRepository(address: $0, name: item.value.name) }
+        }
         lock.withLock {
             guard next != repositoryList else { return }
             repositoryList = next
             save()
         }
+    }
+}
+
+/// A subscribed comic source list as sync carries it, under its address. Older builds sent the place
+/// alone; that still reads, with no name.
+public struct SyncedMangaRepository: Codable, Equatable, Sendable {
+    public var name: String?
+    public var rank: Int
+
+    public init(name: String?, rank: Int) { self.name = name; self.rank = rank }
+
+    private enum CodingKeys: String, CodingKey { case name, rank }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(), let rank = try? single.decode(Int.self) {
+            self.init(name: nil, rank: rank)
+            return
+        }
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(name: try box.decodeIfPresent(String.self, forKey: .name),
+                  rank: try box.decode(Int.self, forKey: .rank))
+    }
+
+    /// A nameless list goes up as the place alone, as older builds send and read it: they cannot read a
+    /// copy holding names and leave it alone, so only lists that have a name stop syncing to them.
+    public func encode(to encoder: Encoder) throws {
+        guard let name else {
+            var single = encoder.singleValueContainer()
+            try single.encode(rank)
+            return
+        }
+        var box = encoder.container(keyedBy: CodingKeys.self)
+        try box.encode(name, forKey: .name)
+        try box.encode(rank, forKey: .rank)
     }
 }
 
@@ -322,7 +414,7 @@ extension NovelSources {
     public var syncSwitches: [String: Bool] { lock.withLock { switches } }
 
     /// The lists merged with other devices': a list they added shows at once and downloads in the background (one that
-    /// fails keeps no sources until it is refreshed), a list they removed goes, and names and order follow. Tests pass
+    /// fails is tried again by `downloadMissing`), a list they removed goes, and names and order follow. Tests pass
     /// `downloads: false`.
     public func adoptLists(_ items: [CloudSyncItem<SyncedNovelList>], downloads: Bool = true) {
         var added: [URL] = [], removed: [URL] = []
@@ -349,9 +441,7 @@ extension NovelSources {
         guard changed else { return }
         self.changed()
         if downloads, !added.isEmpty {
-            Task.detached(priority: .utility) { [weak self] in
-                for address in added { _ = try? await self?.refresh(address) }
-            }
+            Task.detached(priority: .utility) { [weak self] in await self?.downloadMissing(after: 0) }
         }
     }
 

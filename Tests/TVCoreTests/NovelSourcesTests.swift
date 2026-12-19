@@ -40,6 +40,28 @@ import Testing
     #expect(hits[0].books.map(\.sourceKey) == ["s1", "s2"])
 }
 
+@Test func novelExactSearchMatchesWholeContinuousKeywordCaseInsensitively() {
+    var hits: [NovelSearchHit] = []
+    NovelBooks.merge([
+        NovelBook(sourceKey: "s1", url: "/match", name: "The Quiet Sea", author: "A"),
+        NovelBook(sourceKey: "s1", url: "/split", name: "The Quiet: Blue Sea", author: "B"),
+        NovelBook(sourceKey: "s1", url: "/words", name: "Sea of Quiet", author: "C")
+    ], into: &hits, keyword: "  QUIET SEA  ", mode: .exact)
+
+    #expect(hits.map(\.book.url) == ["/match"])
+}
+
+@Test func novelFuzzySearchKeepsCurrentTitleResultsAndExactSearchAllowsBlankKeyword() {
+    let matching = NovelBook(sourceKey: "s1", url: "/match", name: "Quiet Sea", author: "A")
+    let unrelated = NovelBook(sourceKey: "s1", url: "/other", name: "Blue Sky", author: "B")
+    var fuzzyHits: [NovelSearchHit] = []
+    NovelBooks.merge([unrelated, matching], into: &fuzzyHits, keyword: "Quiet Sea")
+    #expect(fuzzyHits.map(\.book.url) == ["/match", "/other"])
+
+    let matcher = NovelSearchMatcher(keyword: " \n ", dimension: .title, mode: .exact)
+    #expect(matcher.matches(name: "Anything", author: "Anyone"))
+}
+
 /// A search over a few hundred sources: every answer is merged on the main thread, so it must stay quick as results pile up.
 @Test func novelSearchMergesManyAnswersQuickly() {
     var hits: [NovelSearchHit] = []
@@ -127,4 +149,56 @@ import Testing
     #expect(NovelExploreKind.keys(lists) == ["全部|/books", "已完结|/books?done=1", "全部|/books#1", "长篇|/books?long=1", "短篇|/books?short=1"])
     // No headings, no wraps: one unheaded row, as before.
     #expect(NovelExploreKind.groups(lists.filter { $0.wrap == nil }).count == 1)
+}
+
+/// The shelf's new-chapter badge never counts more than the chapters after the reading place, nor below zero.
+@Test func novelNewChapterBadgeStaysWithinUnreadChapters() {
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 85, chapterIndex: 10) == 5)
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 85, chapterIndex: 82) == 2)
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 85, chapterIndex: 84) == 0)
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 40, chapterIndex: 60) == 0)
+    #expect(NovelLibrary.ShelfBook.unreadNew(0, count: 85, chapterIndex: 0) == 0)
+}
+
+/// A book with new chapters leads the shelf until another is read: an imported file, which never has new chapters,
+/// stayed behind every serial with unread ones however recently it was read (#7270).
+@Test func novelShelfShowsTheBookReadLastFirst() throws {
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    func book(_ name: String, read minutes: Double, chapters: Int = 100) -> NovelLibrary.ShelfBook {
+        NovelLibrary.ShelfBook(book: NovelBook(sourceKey: "s", url: "https://s.test/" + name, name: name), chapterIndex: 9,
+                               chapterCount: chapters, updated: start + minutes * 60)
+    }
+    func names(_ shelf: [NovelLibrary.ShelfBook]) -> [String] { NovelLibrary.shown(shelf).map(\.book.name) }
+    let local = book("local", read: 30), other = book("other", read: 20)
+    var serial = book("serial", read: 10), old = book("old", read: 0)
+    #expect(names([local, other, serial, old]) == ["local", "other", "serial", "old"])
+
+    // New chapters found after everything was read: first. Found before `local` was read: after it.
+    serial.found(chapters: 103, at: start + 40 * 60)
+    #expect(serial.newChapters == 3)
+    #expect(names([local, other, serial, old]) == ["serial", "local", "other", "old"])
+    serial.newSince = start + 25 * 60
+    #expect(names([local, other, serial, old]) == ["local", "serial", "other", "old"])
+    // Two with new chapters: the latest found first.
+    old.found(chapters: 101, at: start + 50 * 60)
+    #expect(names([local, other, serial, old]) == ["old", "local", "serial", "other"])
+    // Read since, with some still unread: its place is when it was read.
+    serial.updated = start + 60 * 60
+    #expect(names([serial, local, other, old]) == ["serial", "old", "local", "other"])
+
+    // The same count again finds nothing new, and the first count of a book isn't new chapters.
+    let before = serial
+    serial.found(chapters: 103, at: start + 90 * 60)
+    #expect(serial == before)
+    var fresh = book("fresh", read: 0, chapters: 0)
+    fresh.found(chapters: 50)
+    #expect(fresh.newChapters == 0 && fresh.newSince == nil && fresh.chapterCount == 50)
+
+    // Saved and read back; a shelf saved before `newSince` keeps the reading order.
+    let data = try JSONEncoder().encode(old)
+    #expect(try JSONDecoder().decode(NovelLibrary.ShelfBook.self, from: data) == old)
+    var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    object["newSince"] = nil
+    let saved = try JSONDecoder().decode(NovelLibrary.ShelfBook.self, from: JSONSerialization.data(withJSONObject: object))
+    #expect(saved.newChapters == 1 && names([local, saved]) == ["local", "old"])
 }

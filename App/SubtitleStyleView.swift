@@ -325,7 +325,7 @@ private struct FormSubtitleStylePage: View {
                                               range: SubtitleDelay.range, step: SubtitleDelay.step, standard: 0,
                                               identifier: "subtitles.style.delay", format: SubtitleDelay.title)
                     } header: { Text(L10n.text("Timing")) } footer: {
-                        Text(L10n.text("Positive values show the video's own primary subtitles later. Adjust each subtitle file's timing in the playback menu."))
+                        Text(L10n.text("Where every show starts: positive values show the video's own primary subtitles later, negative values earlier. Subtitle & Sound Sync in the player adjusts a show for all its episodes."))
                     }
                 }
                 SettingsCardSection {
@@ -637,7 +637,7 @@ private struct TVSubtitleStylePage: View {
                     }
                     if slot == .primary {
                         TVSettingsSection(title: L10n.text("Timing"),
-                                          footer: L10n.text("Positive values show the video's own primary subtitles later. Adjust each subtitle file's timing in the playback menu.")) {
+                                          footer: L10n.text("Where every show starts: positive values show the video's own primary subtitles later, negative values earlier. Subtitle & Sound Sync in the player adjusts a show for all its episodes.")) {
                             TVSettingsLink(title: L10n.text("Primary Subtitle Delay"), value: SubtitleDelay.title(delay)) {
                                 TVSubtitleValuePage(title: L10n.text("Primary Subtitle Delay"), value: $delay,
                                                     range: SubtitleDelay.range, step: SubtitleDelay.step, standard: 0, format: SubtitleDelay.title)
@@ -783,10 +783,10 @@ enum TVSubtitleStyleMenu {
     @MainActor static func make(secondary: Bool) -> UIMenu {
         var children = items(for: .primary)
         if secondary {
-            children.append(UIMenu(title: SubtitleStyle.Slot.secondary.title, image: UIImage(systemName: "captions.bubble"),
+            children.append(UIMenu(title: SubtitleStyle.Slot.secondary.title, image: MenuIcon.uiImage("captions.bubble"),
                                    children: items(for: .secondary)))
         }
-        return UIMenu(title: L10n.text("Subtitle Style"), image: UIImage(systemName: "textformat.size"), children: children)
+        return UIMenu(title: L10n.text("Subtitle Style"), image: MenuIcon.uiImage("textformat.size"), children: children)
     }
 
     @MainActor private static func items(for slot: SubtitleStyle.Slot) -> [UIMenuElement] {
@@ -817,7 +817,7 @@ enum TVSubtitleStyleMenu {
             choices(L10n.text("Chinese Script"), "character", NovelScript.allCases, slot: slot, title: scriptTitle,
                     isOn: { $0 == style.script }) { $0.script = $1 },
             UIMenu(options: .displayInline, children: [
-                UIAction(title: L10n.text("Reset to Standard"), image: UIImage(systemName: "arrow.counterclockwise"),
+                UIAction(title: L10n.text("Reset to Standard"), image: MenuIcon.uiImage("arrow.counterclockwise"),
                          attributes: style == slot.standardStyle ? [.disabled] : []) { _ in slot.standardStyle.save(for: slot) },
             ]),
         ]
@@ -826,7 +826,7 @@ enum TVSubtitleStyleMenu {
     @MainActor private static func choices<Choice: Sendable>(_ title: String, _ symbol: String, _ options: [Choice], slot: SubtitleStyle.Slot,
                                                               title name: (Choice) -> String, isOn: (Choice) -> Bool,
                                                               set: @escaping @MainActor @Sendable (inout SubtitleStyle, Choice) -> Void) -> UIMenu {
-        UIMenu(title: title, image: UIImage(systemName: symbol), children: options.map { option in
+        UIMenu(title: title, image: MenuIcon.uiImage(symbol), children: options.map { option in
             UIAction(title: name(option), state: isOn(option) ? .on : .off) { _ in change(slot) { set(&$0, option) } }
         })
     }
@@ -845,6 +845,78 @@ enum TVSubtitleStyleMenu {
         case .traditional: L10n.text("Traditional")
         case .simplified: L10n.text("Simplified")
         }
+    }
+}
+#endif
+
+#if !os(tvOS)
+/// Subtitle Style in the player's menus on iPhone, iPad and the Mac (#6578), as Apple TV has it (`TVSubtitleStyleMenu`):
+/// the size, place and opacity, and the second line's when one shows, changed on the playing video
+/// (`SubtitleStyle.changed`). More… opens the whole editor over the player.
+struct PlayerSubtitleStyleMenu: View {
+    /// A second line is showing: its look is offered too.
+    var secondary: Bool
+    let more: () -> Void
+    @State private var primary = SubtitleStyle.load()
+    @State private var second = SubtitleStyle.load(for: .secondary)
+
+    var body: some View {
+        Menu {
+            choices(for: .primary)
+            if secondary {
+                Menu { choices(for: .secondary) } label: { Label(SubtitleStyle.Slot.secondary.title, menuIcon: "captions.bubble") }
+            }
+            Divider()
+            Button(action: more) { Label(L10n.text("More…"), menuIcon: "slider.horizontal.3") }
+                .accessibilityIdentifier("player.subtitleSettings")
+        } label: {
+            Label(L10n.text("Subtitle Style"), menuIcon: "textformat.size")
+        }
+        .accessibilityIdentifier("player.subtitleStyle")
+        .onReceive(NotificationCenter.default.publisher(for: SubtitleStyle.changed)) { _ in
+            primary = SubtitleStyle.load(); second = SubtitleStyle.load(for: .secondary)
+        }
+    }
+
+    @ViewBuilder private func choices(for slot: SubtitleStyle.Slot) -> some View {
+        let style = slot == .primary ? primary : second
+        let percent = FloatingPointFormatStyle<Double>.Percent().precision(.fractionLength(0))
+        Picker(selection: Binding(get: { Self.option(style.size, in: Self.sizes) }, set: { size in change(slot) { $0.size = size } })) {
+            ForEach(Self.with(style.size, Self.sizes), id: \.self) { Text(($0 / 5).formatted(percent)).tag($0) }
+        } label: { Label(L10n.text("Size"), menuIcon: "textformat.size") }
+        .pickerStyle(.menu)
+        Picker(selection: Binding(get: { SubtitleSpot.of(style) }, set: { spot in if let spot { change(slot) { spot.apply(to: &$0) } } })) {
+            ForEach(SubtitleSpot.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
+            // Dragged somewhere else in the editor: said so, not offered.
+            if SubtitleSpot.of(style) == nil { Text(L10n.text("Custom")).tag(SubtitleSpot?.none) }
+        } label: { Label(L10n.text("Position"), menuIcon: "arrow.up.and.down") }
+        .pickerStyle(.menu)
+        Picker(selection: Binding(get: { Self.option(style.opacity, in: Self.opacities) }, set: { opacity in change(slot) { $0.opacity = opacity } })) {
+            ForEach(Self.with(style.opacity, Self.opacities), id: \.self) { Text($0.formatted(percent)).tag($0) }
+        } label: { Label(L10n.text("Opacity"), menuIcon: "circle.lefthalf.filled") }
+        .pickerStyle(.menu)
+    }
+
+    /// Apple TV's steps: 60% to 180% of the standard size, and four opacities.
+    static let sizes: [Double] = [3, 3.5, 4, 4.5, 5, 5.5, 6, 7, 8, 9]
+    static let opacities: [Double] = [0.25, 0.5, 0.75, 1]
+
+    /// The steps with `value` among them when the editor set one between them, so it shows as chosen.
+    static func with(_ value: Double, _ steps: [Double]) -> [Double] {
+        steps.contains { abs($0 - value) < 0.001 } ? steps : (steps + [value]).sorted()
+    }
+
+    /// The step `value` is, give or take rounding, else `value` itself.
+    static func option(_ value: Double, in steps: [Double]) -> Double {
+        steps.first { abs($0 - value) < 0.001 } ?? value
+    }
+
+    /// Saved after `edit`, which the playing video's subtitles follow at once.
+    private func change(_ slot: SubtitleStyle.Slot, _ edit: (inout SubtitleStyle) -> Void) {
+        var style = SubtitleStyle.load(for: slot)
+        edit(&style)
+        style.save(for: slot)
+        if slot == .primary { primary = style.clamped } else { second = style.clamped }
     }
 }
 #endif

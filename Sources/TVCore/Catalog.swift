@@ -227,7 +227,9 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
                 let parts = item.split(separator: "$", maxSplits: 1).map(String.init)
                 episodes.append(Episode(id: "\(groupIndex)-\(index)", name: parts.count == 2 ? HTMLText.name(parts[0]) : L10n.text("Play"), address: parts.last ?? item, flag: flag, videoID: id))
             }
-            groups.append(episodes)
+            // A line listed in neither direction (E01, E08, …) is put in episode-number order (#7550);
+            // ascending and newest-first lines keep the source's order.
+            groups.append(EpisodeLabels.inNumberOrder(episodes))
         }
         // Collection APIs often list a web player group (".../share/<id>") before the m3u8 group of the
         // same episodes, so groups of direct media come first and are what playback starts with.
@@ -407,9 +409,11 @@ public struct CatalogClient: Sendable {
             else if let data = try? JSONEncoder().encode(ext) { values["extend"] = String(data: data, encoding: .utf8) }
         }
         parts.queryItems = (parts.queryItems ?? []).filter { values[$0.name] == nil } + values.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
-        // A query item keeps `+`, which servers read as a space: escape it in the filters (base64 has `+`).
+        // A query item keeps `+`, which servers read as a space: escape it in every value this request adds
+        // (base64 in ext/extend/f, but equally a search word, an id or a token in any other parameter).
+        // The endpoint's own query is left exactly as written: those items are not in `values`.
         parts.percentEncodedQueryItems = parts.percentEncodedQueryItems?.map { item in
-            values[item.name] == nil || !["ext", "extend", "f"].contains(item.name) ? item
+            values[item.name] == nil ? item
                 : URLQueryItem(name: item.name, value: item.value?.replacingOccurrences(of: "+", with: "%2B"))
         }
         guard let url = parts.url else { throw TVError.invalidURL }
@@ -418,6 +422,8 @@ public struct CatalogClient: Sendable {
     /// Every answer, or failure, feeds the source's `SourceHealth` — except a line that won't play.
     private func request(_ params: [String: String], fresh: Bool = false) async throws -> [String: JSONValue] {
         let started = ContinuousClock.now
+        // Its proxy addresses (`getProxy()`) go to this source from now on, the posters of this very answer among them.
+        if answersOwnProxy { SpiderProxy.note(self) }
         do {
             let json = try await perform(params, fresh: fresh)
             await SourceHealth.shared.record(site, origin: origin, seconds: started.duration(to: .now).seconds, error: nil)
@@ -436,10 +442,17 @@ public struct CatalogClient: Sendable {
             throw error
         }
     }
+    /// A JavaScript source run as a script (not a CatPawOpen bundle, which serves its own proxy), whose `getProxy()`
+    /// addresses its own `proxy(params)` answers (SpiderProxy).
+    var answersOwnProxy: Bool {
+        site.runtime == .javascript && site.raw["catPawOpen"] == nil && !site.isCloudFiles && !site.isTelegram
+    }
     /// The source's JAR spider's answer to a query on Android TVBox's local proxy (`do=live&…`), which a
     /// subscription's live playlists can point at (`LoopbackPlaylist`). FongMi hands these to the archive's
     /// `Proxy.proxy`, and to the spider's own `proxy` for `do=jar`; the plugin runtime does the same.
     func spiderProxy(_ query: String) async throws -> LoopbackPlaylist.Answer {
+        // A JavaScript source's own proxy (`getProxy()`, SpiderProxy) is its script's `proxy(params)`.
+        if answersOwnProxy { return try LoopbackPlaylist.Answer(try await perform(["proxy": query])) }
         guard site.runtime == .jar, EmbeddedJarHost.available, let archive = try site.pluginURL(origin: origin, fallback: jarURL) else {
             throw LoopbackPlaylist.needsPlugin
         }
@@ -821,7 +834,8 @@ public struct CatalogClient: Sendable {
     /// `parser + page`, type 1 asks that JSON service, type 2 and 3 fail, and type 4 races
     /// every type 0 and type 1 parser. A flag list on a parser limits that type to the
     /// parsers that contain the episode flag; if none contain it, that type uses them all.
-    /// Any other page runs the HTML and JSON fast path first, then sniffs the page.
+    /// Any other page runs the HTML and JSON fast path first (its JSON parsers under the
+    /// same flag rule), then sniffs the page.
     /// The 15 second clock belongs to the sniffer, not to this function.
     ///
     /// A client sniffer wins. Otherwise the process-wide `WebSniff.current` is used.
@@ -885,7 +899,7 @@ public struct CatalogClient: Sendable {
                 throw Self.webDetectionError
             }
         }
-        if let found = await WebPlayback.resolve(page: choice.address, headers: plan.headers, parses: parses, http: http) {
+        if let found = await WebPlayback.resolve(page: choice.address, headers: plan.headers, parses: parses, flag: plan.group, http: http) {
             return Channel(name: choice.name, group: plan.group, url: found.url, headers: found.headers)
         }
         return try await sniff(plan, choice: choice, target: choice.address, headers: plan.headers, click: plan.click)

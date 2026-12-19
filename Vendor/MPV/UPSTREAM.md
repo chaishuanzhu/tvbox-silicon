@@ -25,11 +25,18 @@ LGPL-2.1-or-later headers):
 | `0003-audiounit-clamp-hw-channel-layout.patch` | `0005-audiounit-clamp-hw-channel-layout.patch` | Keeps the AudioUnit output's channel layout within what the route can take. |
 | `0004-audiounit-stereo-when-layout-unavailable.patch` | `0006-audiounit-stereo-when-layout-unavailable.patch` | Falls back to stereo when the route reports no layout. |
 
-Our own patch:
+Our own patches:
 
 | Here | What it does |
 |---|---|
 | `0005-vo-avfoundation-arc-build.patch` | `vo_avfoundation.m` needs ARC, but the rest of mpv's Objective-C is manual retain/release, so `meson.build` compiles that one file into a small static library with `-fobjc-arc` and links its objects into libmpv. The window ID is cast to the layer through `void *`, which ARC accepts. `osdep/utils-mac.c` (CFString helpers the audio and video outputs use) is also built when cocoa is off. |
+| `0007-stream-cb-unlink-cancel-before-close.patch` | `stream_cb` closes a `yingxia://` stream by calling our `close_fn`, which frees the reader, while the stream's cancel hook still points at it until mpv frees the stream. A stop on the player thread in between called `cancel_fn` with the freed reader (SIGSEGV in `objc_msgSend` under `mp_cancel_trigger`, 1.8.55). The patch unlinks the hook first and zeroes the stream's private data. Upstream master has the same code. |
+
+Backported from upstream mpv (commits after v0.41.0, combined into one patch):
+
+| Here | Upstream commits | What it does |
+|---|---|---|
+| `0006-coreaudio-unregister-hotplug-on-init-failure.patch` | [`af067b5ea8e5`](https://github.com/mpv-player/mpv/commit/af067b5ea8e5fe396ebd9d3f895e51a7e75b3c09), [`c5d391adba7b`](https://github.com/mpv-player/mpv/commit/c5d391adba7bd024954d0df1e0405f5749f4d4ca) | The Mac's CoreAudio output registers its device listeners only after the audio unit works, and cleans up when init fails. In 0.41.0 a failed init left the listeners pointing at a freed output, so the next audio device change crashed the app in `hotplug_cb` → `mp_msg`. Drop this patch when mpv moves past 0.41. |
 
 mpv is configured with `-Dgl=disabled`: `gl` is the only feature that stays on with `-Dauto_features=disabled`, and
 without a GL output it stops the configure step.

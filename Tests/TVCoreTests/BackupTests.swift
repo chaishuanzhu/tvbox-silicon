@@ -287,20 +287,71 @@ private final class Nutstore409Protocol: URLProtocol, @unchecked Sendable {
         #expect(fresh.snapshot(Profile.main, subscriptions: []).sourceGroups == [singles, kids])
 
         // Merge: the same group (by id, or by name when made apart) gains the backup's sources after its own; a source
-        // already in a group here stays there; other groups are added.
+        // already in a group here stays there; other groups are added, even one left with no sources (a group is the
+        // viewer's own tag and stays until deleted).
         let used = library()
         let mine = SourceFolder(id: "local", name: "Singles", created: Date(timeIntervalSince1970: 50), keys: ["o|z", "o|c"])
         used.folders.adopt([mine])
         var synced = false
         used.folders.onChange = { synced = true }
         _ = used.restore(read.profiles[0], subscriptions: [], mode: .merge)
-        #expect(used.folders.folders.map(\.id) == ["local"])
+        #expect(used.folders.folders.map(\.id) == ["local", "g2"])
         #expect(used.folders.folders[0].keys == ["o|z", "o|c", "o|a", "o|b"])
+        #expect(used.folders.folders[1].name == "Kids" && used.folders.folders[1].keys.isEmpty)
         #expect(synced)
 
         // Replace leaves exactly the backup's.
         _ = used.restore(read.profiles[0], subscriptions: [], mode: .replace)
         #expect(used.folders.folders == [singles, kids])
+    }
+
+    /// Pinned category chips, each row's order and its hidden chips travel in a backup too: the file's round
+    /// trip, an older file without them, and how Merge and Replace combine them with this device's.
+    @Test func tabLayoutRoundTripAndRestore() throws {
+        var document = sample()
+        document.profiles[0].pinnedTabs = [#"["live|a","news"]"#]
+        document.profiles[0].tabOrder = [#"["live|a","news"]"#, #"["live|a","sport"]"#]
+        document.profiles[0].hiddenTabs = [#"["live|a","sport"]"#]
+        let read = try BackupDocument.decode(document.encoded())
+        #expect(read == document)
+        #expect(read.profiles[1].pinnedTabs == nil && read.profiles[1].tabOrder == nil && read.profiles[1].hiddenTabs == nil)
+
+        // A backup from before they were kept leaves this device's alone, even on Replace.
+        let old = try BackupDocument.decode(Data(#"{"format":"yingxia-backup","version":1,"profiles":[{"id":"main"}]}"#.utf8))
+        #expect(old.profiles[0].pinnedTabs == nil && old.profiles[0].tabOrder == nil && old.profiles[0].hiddenTabs == nil)
+        let kept = library()
+        kept.pinnedTabs.adopt([#"["live|b","kids"]"#])
+        kept.tabLayout.adoptOrder([#"["live|b","kids"]"#])
+        kept.tabLayout.adoptHidden([#"["live|b","kids"]"#])
+        _ = kept.restore(old.profiles[0], subscriptions: [], mode: .replace)
+        #expect(kept.pinnedTabs.savedKeys == [#"["live|b","kids"]"#])
+        #expect(kept.tabLayout.savedOrderKeys == [#"["live|b","kids"]"#])
+        #expect(kept.tabLayout.savedHiddenKeys == [#"["live|b","kids"]"#])
+
+        // An empty device takes them, and its next backup carries them again.
+        let fresh = library()
+        _ = fresh.restore(read.profiles[0], subscriptions: [], mode: .merge)
+        #expect(fresh.pinnedTabs.savedKeys == document.profiles[0].pinnedTabs)
+        #expect(fresh.tabLayout.savedOrderKeys == document.profiles[0].tabOrder)
+        #expect(fresh.tabLayout.savedHiddenKeys == document.profiles[0].hiddenTabs)
+        let again = fresh.snapshot(Profile.main, subscriptions: [])
+        #expect(again.pinnedTabs == document.profiles[0].pinnedTabs)
+        #expect(again.tabOrder == document.profiles[0].tabOrder)
+        #expect(again.hiddenTabs == document.profiles[0].hiddenTabs)
+
+        // Merge adds the backup's after this device's; Replace leaves exactly the backup's.
+        let used = library()
+        used.pinnedTabs.adopt([#"["live|b","kids"]"#])
+        used.tabLayout.adoptOrder([#"["live|a","sport"]"#, #"["live|a","news"]"#])
+        used.tabLayout.adoptHidden([#"["live|b","kids"]"#])
+        _ = used.restore(read.profiles[0], subscriptions: [], mode: .merge)
+        #expect(used.pinnedTabs.savedKeys == [#"["live|b","kids"]"#, #"["live|a","news"]"#])
+        #expect(used.tabLayout.savedOrderKeys == [#"["live|a","sport"]"#, #"["live|a","news"]"#])
+        #expect(used.tabLayout.savedHiddenKeys == [#"["live|b","kids"]"#, #"["live|a","sport"]"#])
+        _ = used.restore(read.profiles[0], subscriptions: [], mode: .replace)
+        #expect(used.pinnedTabs.savedKeys == document.profiles[0].pinnedTabs)
+        #expect(used.tabLayout.savedOrderKeys == document.profiles[0].tabOrder)
+        #expect(used.tabLayout.savedHiddenKeys == document.profiles[0].hiddenTabs)
     }
 
     @Test func subscriptionLists() {
@@ -429,5 +480,60 @@ private final class Nutstore409Protocol: URLProtocol, @unchecked Sendable {
         let history = BackupShelves.comics([syncProgress(1, chapter: 60, at: early), syncProgress(2, chapter: 3, at: early)], read.comicHistory, mode: .merge)
         #expect(history.map(\.chapterIndex) == [40, 3])
         #expect(BackupShelves.comics([MangaLibrary.Favorite](), read.comicFavorites, mode: .replace).count == 1)
+    }
+
+    /// A backup from before `settingsKeys` (#6342) held a shorter list: Replace clears only the keys it could have held
+    /// and leaves a key added since as this device has it. A backup with `settingsKeys` clears what it covered.
+    @Test func replaceLeavesKeysAnOlderBackupNeverHad() throws {
+        let keys: [String: BackupValue.Kind] = ["old.flag": .bool, "new.speed": .double, "new.style": .string]
+        let defaults = UserDefaults(suiteName: "backup." + UUID().uuidString)!
+        defaults.set(true, forKey: "old.flag"); defaults.set(1.5, forKey: "new.speed"); defaults.set("classic", forKey: "new.style")
+        // An older backup of a device where nothing was changed: no values, and no `settingsKeys`.
+        let older = try BackupDocument.decode(Data(#"{"format":"yingxia-backup","version":3,"settings":{}}"#.utf8))
+        #expect(older.settingsKeys == nil)
+        BackupSettings.write(older.settings, to: defaults, keys: keys, mode: .replace, covered: older.settingsKeys.map(Set.init) ?? ["old.flag"])
+        #expect(defaults.object(forKey: "old.flag") == nil)
+        #expect(defaults.double(forKey: "new.speed") == 1.5)
+        #expect(defaults.string(forKey: "new.style") == "classic")
+
+        // A newer backup covered every key: Replace takes exactly its values, through the file.
+        var newer = BackupDocument(device: "test", appVersion: "1.8.51")
+        newer.settings = ["new.speed": .double(2)]
+        newer.settingsKeys = keys.keys.sorted()
+        let read = try BackupDocument.decode(newer.encoded())
+        #expect(read.settingsKeys == ["new.speed", "new.style", "old.flag"])
+        BackupSettings.write(read.settings, to: defaults, keys: keys, mode: .replace, covered: read.settingsKeys.map(Set.init) ?? [])
+        #expect(defaults.double(forKey: "new.speed") == 2)
+        #expect(defaults.object(forKey: "new.style") == nil)
+
+        // A value of the wrong kind (a damaged file) is skipped: the device keeps its own.
+        defaults.set("classic", forKey: "new.style")
+        BackupSettings.write(["new.style": .bool(true)], to: defaults, keys: keys, mode: .replace, covered: Set(keys.keys))
+        #expect(defaults.string(forKey: "new.style") == "classic")
+    }
+
+    /// The next-episode precache settings joined each profile's list in #6342: an older profile backup leaves them as
+    /// this device has them on Replace; one made now carries them.
+    @Test func anOlderProfileBackupLeavesThePrecacheSettings() throws {
+        var older = try BackupDocument.decode(sample().encoded()).profiles[0]
+        older.settingsKeys = nil
+        older.settings = older.settings.filter { BackupSettings.legacyProfileKeys.contains($0.key) }
+        let used = library()
+        used.defaults.set(false, forKey: "precacheNextEpisode")
+        used.defaults.set(200, forKey: "precacheNextMegabytes")
+        _ = used.restore(older, subscriptions: [], mode: .replace)
+        #expect(used.defaults.object(forKey: "precacheNextEpisode") as? Bool == false)
+        #expect(used.defaults.integer(forKey: "precacheNextMegabytes") == 200)
+
+        let source = library()
+        source.defaults.set(false, forKey: "precacheNextEpisode")
+        let current = try BackupDocument.decode({ var d = BackupDocument(device: "test", appVersion: "1.8.51")
+            d.profiles = [source.snapshot(Profile.main, subscriptions: [])]; return d }().encoded()).profiles[0]
+        #expect(current.settingsKeys?.contains("precacheNextProgress") == true)
+        let other = library()
+        other.defaults.set(50, forKey: "precacheNextProgress")
+        _ = other.restore(current, subscriptions: [], mode: .replace)
+        #expect(other.defaults.object(forKey: "precacheNextEpisode") as? Bool == false)
+        #expect(other.defaults.object(forKey: "precacheNextProgress") == nil)
     }
 }

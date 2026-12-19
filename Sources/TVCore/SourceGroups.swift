@@ -29,6 +29,9 @@ public struct SourceGroup: Equatable, Sendable, Identifiable {
     public var kind: Kind
     public var title: String
     public var sites: [Site]
+    public init(kind: Kind, title: String, sites: [Site]) {
+        self.kind = kind; self.title = title; self.sites = sites
+    }
     public var id: String {
         switch kind {
         case .pinned: "pinned"
@@ -83,9 +86,15 @@ public enum SourceGroups {
                 if !own.isEmpty { groups.append(SourceGroup(kind: .folder(folder.id), title: folder.name, sites: own)) }
             }
         }
+        // Each subscription's sources, gathered in one pass: filtering every merged source again for each subscription took
+        // seconds with hundreds of subscriptions (#7868).
+        var byOrigin: [URL: [Site]] = [:]
+        for site in mergedSites where !site.isBuiltIn {
+            if let origin = site.provenance?.origin { byOrigin[origin, default: []].append(site) }
+        }
         for entry in entries where entry.enabled {
             guard let origin = documents[entry.address]?.origin else { continue }
-            let own = mergedSites.filter { !$0.isBuiltIn && $0.provenance?.origin == origin && !isPinned($0, fallback: origin) && eligible($0) && !filed($0) }
+            let own = (byOrigin[origin] ?? []).filter { !isPinned($0, fallback: origin) && eligible($0) && !filed($0) }
             let arranged = SourceStrategy.arrange(own, where: { _ in true })
             if !arranged.isEmpty { groups.append(SourceGroup(kind: .subscription(entry.address), title: entry.title, sites: arranged)) }
         }
@@ -114,6 +123,16 @@ public enum SourceGroups {
 
 /// A subscription's card on the Sources page: which group it opens, and when it gives way to the viewer's own groups.
 public enum SubscriptionFiling {
+    /// The sources of enabled subscriptions that bring exactly one, keyed by their own subscription's address so two
+    /// sources of the same name from different subscriptions stay apart.
+    public static func singleSourceKeys(entries: [SubscriptionEntry], documents: [String: Subscription]) -> Set<String> {
+        Set(entries.compactMap { entry in
+            guard entry.enabled, let document = documents[entry.address], document.sites.count == 1,
+                  let site = document.sites.first else { return nil }
+            return SourceFolders.key(site, origin: document.origin)
+        })
+    }
+
     /// Whether the subscription brings the sources the app lists as Recommended. A Telegram channel's source and a drive's
     /// are built in too, but they go to the Telegram and Drives & Servers groups, so neither counts: a channel added as a
     /// subscription would otherwise take Recommended's card away and open it under its own name.
@@ -125,6 +144,15 @@ public enum SubscriptionFiling {
     public static func isTelegramChannel(_ document: Subscription?) -> Bool {
         guard let document, !document.sites.isEmpty else { return false }
         return document.sites.allSatisfy(\.isTelegram)
+    }
+
+    /// The turned-on subscription a Telegram channel's source was added as. The source itself reads as built in
+    /// (it joins the Telegram group, not a subscription's), so provenance cannot name its subscription the way it
+    /// does other sources'; without this its menus offered no way to open that subscription and remove the channel
+    /// from where it shows (#6652). A channel added twice under two addresses is the first one's, as elsewhere.
+    public static func entry(for site: Site, entries: [SubscriptionEntry], documents: [String: Subscription]) -> SubscriptionEntry? {
+        guard site.isTelegram else { return nil }
+        return entries.first { $0.enabled && documents[$0.address]?.sites.contains { $0.key == site.key } == true }
     }
 
     /// The group a turned-on subscription's card opens, and the sources of its own there. Its own group; for a Telegram
@@ -144,11 +172,37 @@ public enum SubscriptionFiling {
     }
 
     /// A subscription whose every source the viewer moved into their own groups: its card gives way to theirs, which is
-    /// the point of the groups (#3670). Its sources' menus still open it. `hasFolders` says whether the viewer made any.
-    public static func away(entry: SubscriptionEntry, groups: [SourceGroup], document: Subscription?, hasFolders: Bool) -> Bool {
-        guard entry.enabled, hasFolders, !groups.contains(where: { $0.id == entry.address }), let document,
+    /// the point of the groups (#3670). Its sources' menus still open it. Hiding every source in a group empties the
+    /// group, so a filed source waiting in Hidden stands its card down too, or the card came back (#6502).
+    public static func away(entry: SubscriptionEntry, groups: [SourceGroup], document: Subscription?, folders: [SourceFolder], folderKey: (Site) -> String) -> Bool {
+        guard entry.enabled, !folders.isEmpty, !groups.contains(where: { $0.id == entry.address }), let document,
               !document.sites.contains(where: \.isBuiltIn) else { return false }
-        return groups.contains { group in group.folderID != nil && group.sites.contains { $0.provenance?.origin == document.origin } }
+        let filed = Set(folders.flatMap(\.keys))
+        return groups.contains { group in
+            (group.folderID != nil || group.kind == .hidden) &&
+                group.sites.contains { $0.provenance?.origin == document.origin && filed.contains(folderKey($0)) }
+        }
+    }
+
+    /// The addresses of the subscriptions `away` stands down, for all of them at once: asking `away` of each went through
+    /// every group again for every subscription, which took seconds on the Sources page with hundreds of them (#7868).
+    public static func awayAddresses(entries: [SubscriptionEntry], groups: [SourceGroup], documents: [String: Subscription],
+                                     folders: [SourceFolder], folderKey: (Site) -> String) -> Set<String> {
+        guard !folders.isEmpty else { return [] }
+        let filed = Set(folders.flatMap(\.keys))
+        let ids = Set(groups.map(\.id))
+        // The subscriptions, by origin, with a filed source in one of the viewer's groups or in Hidden.
+        var origins = Set<URL>()
+        for group in groups where group.folderID != nil || group.kind == .hidden {
+            for site in group.sites {
+                if let origin = site.provenance?.origin, filed.contains(folderKey(site)) { origins.insert(origin) }
+            }
+        }
+        return Set(entries.compactMap { entry in
+            guard entry.enabled, !ids.contains(entry.address), let document = documents[entry.address],
+                  !document.sites.contains(where: \.isBuiltIn), origins.contains(document.origin) else { return nil }
+            return entry.address
+        })
     }
 }
 

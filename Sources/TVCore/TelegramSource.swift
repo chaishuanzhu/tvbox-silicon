@@ -15,6 +15,11 @@ public enum TelegramSource {
     static let keyPrefix = "builtin.telegram."
     static let api = "csp_YingxiaTelegram"
 
+    /// Whether an address names a Telegram page (a channel, a group, an invite, a post), directly or through an entry
+    /// that reads t.me (#2556). A link like this copied in another app is a chat being shared, not a subscription, so
+    /// the Sources page leaves it on the clipboard instead of adding it (#6652).
+    public static func isTelegramAddress(_ url: URL) -> Bool { TelegramEndpoint.split(url) != nil }
+
     /// Whether an address is on Telegram at all: `t.me`, `telegram.me`, `telegram.dog` or `www.t.me`.
     static func isTelegramHost(_ url: URL) -> Bool {
         guard let host = url.host()?.lowercased() else { return false }
@@ -181,7 +186,10 @@ public enum TelegramSource {
     /// episode of its own: a series is posted as one share of the whole season. A share that can't be read stays one
     /// line, which plays its first video.
     static func quarkShares(in post: Post) async -> [String: [QuarkFiles.SharedVideo]] {
-        let links = post.links.compactMap { link in URL(string: link.url).flatMap(QuarkShareLink.init).map { (link.url, $0) } }.prefix(4)
+        // The same share is often linked twice in one post; duplicates must not spend the four expansions.
+        var seen: Set<String> = []
+        let links = post.links.compactMap { link in URL(string: link.url).flatMap(QuarkShareLink.init).map { (link.url, $0) } }
+            .filter { seen.insert($0.1.id + "?" + $0.1.passcode).inserted }.prefix(4)
         return await withTaskGroup(of: (String, [QuarkFiles.SharedVideo])?.self) { group in
             for (address, share) in links {
                 group.addTask { (try? await QuarkFiles.quark.sharedVideos(share)).map { (address, $0.videos) } }
@@ -443,12 +451,12 @@ public enum TelegramSource {
             }
             return href.contains("?q=") ? nil : Link(name: name, url: href)
         }
-        // A code written beside a Baidu link belongs to the links that have no `pwd` of their own.
+        // A code written beside a Baidu or Quark link belongs to the links that have no `pwd` of their own.
         if let password, !password.isEmpty {
             found = found.map { link in
                 guard var components = URLComponents(string: link.url),
                       let host = components.host?.lowercased(),
-                      host == "pan.baidu.com" || host == "yun.baidu.com" || host.hasSuffix(".pan.baidu.com"),
+                      host == "pan.baidu.com" || host == "yun.baidu.com" || host.hasSuffix(".pan.baidu.com") || host == "pan.quark.cn",
                       components.queryItems?.contains(where: { $0.name == "pwd" }) != true else { return link }
                 components.queryItems = (components.queryItems ?? []) + [URLQueryItem(name: "pwd", value: password)]
                 return components.url.map { Link(name: link.name, url: $0.absoluteString) } ?? link

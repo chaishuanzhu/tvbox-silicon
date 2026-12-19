@@ -89,9 +89,16 @@ struct MangaDetailView: View {
 
     private func load(fresh: Bool = false) async {
         failure = nil
+        // A refresh of a page already showing chapters says what it found, so a pull that changes nothing on screen
+        // still reads as done (#7538).
+        let shown = fresh ? details?.chapters.count : nil
         do {
             let loaded = try await MangaRuntime.shared.details(comic.sourceKey, id: comic.id, fresh: fresh)
             details = loaded
+            if let shown {
+                let added = loaded.chapters.count - shown
+                store.notice = added > 0 ? L10n.text("%lld new chapters", added) : L10n.text("Up to Date")
+            }
             store.saw(loaded.chapters.count, of: comic)
             if let index = store.progress(comic).flatMap({ progress in loaded.groups.firstIndex { $0.chapters.contains { $0.id == progress.chapterID } } }) { group = index }
             if continuesReading, reading == nil, !fresh { readOn() }
@@ -117,7 +124,11 @@ struct MangaDetailView: View {
             #endif
             if UserDefaults.standard.bool(forKey: "qaMangaRead"), reading == nil { read(at: max(0, UserDefaults.standard.integer(forKey: "qaMangaChapter")), page: UserDefaults.standard.integer(forKey: "qaMangaStartPage")) }
             #endif
-        } catch { failure = error.mangaMessage }
+        } catch {
+            // A refresh that fails keeps the chapter list already shown and says so, instead of replacing it
+            // with the error page (#7169).
+            if details == nil { failure = error.mangaMessage } else { store.notice = error.mangaMessage }
+        }
     }
 
     /// Read from the start, or Continue where the viewer stopped.
@@ -275,9 +286,9 @@ struct MangaDetailView: View {
     }
 
     #if os(macOS)
-    private let chapterColumns = [GridItem(.adaptive(minimum: 150), spacing: 10)]
+    private let chapterMinimum: CGFloat = 150
     #else
-    private let chapterColumns = [GridItem(.adaptive(minimum: 104), spacing: 10)]
+    private let chapterMinimum: CGFloat = 104
     #endif
 
     #if os(tvOS)
@@ -371,8 +382,11 @@ struct MangaDetailView: View {
                     .contextMenu { MangaChapterCacheMenuItems(comic: named, chapter: nil, chapters: []) }
             } else {
                 let shown = details.groups.indices.contains(group) ? details.groups[group].chapters : chapters
+                // Names longer than a chip holds get wider columns, as on tvOS above: at 104 a long name
+                // truncates to 「第十一话 千年…」, hiding the part that tells chapters apart (#7443).
+                let longNames = (shown.map(\.title.count).max() ?? 0) > 6
                 GlassGroup(spacing: 10) {
-                    LazyVGrid(columns: chapterColumns, spacing: 10) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: longNames ? 160 : chapterMinimum), spacing: 10)], spacing: 10) {
                         ForEach(newestFirst ? shown.reversed() : shown) { chapter in
                             let last = chapter.id == progress?.chapterID
                             let read = store.isChapterRead(chapter, of: comic)
@@ -433,7 +447,7 @@ struct MangaDetailView: View {
         }
         // The first chapter has nothing before it: Mark as Read says it all.
         if list.first != chapter {
-            Button(L10n.text("Mark as Read Up to Here"), systemImage: "text.badge.checkmark") {
+            Button(L10n.text("Mark as Read Up to Here"), menuIcon: "text.badge.checkmark") {
                 withAnimation(.smooth) { store.markChaptersRead(upTo: chapter, in: list, chapters: chapters, of: named) }
             }
         }
@@ -505,6 +519,9 @@ struct MangaDetailView: View {
                 .padding(.bottom, 40)
             }
             .scrollIndicators(.hidden)
+            // Pull to re-ask the source: chapters are kept for 30 minutes, so a just-updated comic otherwise
+            // shows its old chapter list with no way to sync it (#7169).
+            .refreshable { await load(fresh: true) }
             .safeAreaInset(edge: .bottom, spacing: 0) { selectionBar }
         }
         .background { MangaPageBackground(image: heroCover) }
@@ -675,6 +692,12 @@ struct MangaDetailView: View {
                     withAnimation(.smooth) { store.toggleFavorite(current) }
                 }
                 sourceSwitchMenu.controlButton().appControlSize(.large)
+                // The Mac has no pull to refresh: the chapters are asked again here, or with Command-R (#7538).
+                MacPlate(symbol: "arrow.clockwise", caption: L10n.text("Refresh"), id: "manga.refresh") {
+                    Task { await load(fresh: true) }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(details == nil)
                 if progress != nil, !chapters.isEmpty {
                     MacPlate(symbol: "arrow.counterclockwise", caption: L10n.text("Start Over"), id: "manga.startOver") {
                         read(at: 0, page: 0)
@@ -807,7 +830,7 @@ private struct MangaBookmarkList: View {
                     ForEach(bookmarks) { bookmark in
                         item(bookmark)
                             .contextMenu {
-                                Button(L10n.text("Remove Bookmark"), systemImage: "bookmark.slash", role: .destructive) {
+                                Button(L10n.text("Remove Bookmark"), menuIcon: "bookmark.slash", role: .destructive) {
                                     withAnimation(.smooth) { store.removeBookmark(bookmark) }
                                 }
                             }

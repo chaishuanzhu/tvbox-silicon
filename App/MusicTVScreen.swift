@@ -25,7 +25,7 @@ struct MusicPlayerScreen: View {
                         video?.url.absoluteString ?? "", skin.rawValue, deck.rawValue, music.lyricsScript.rawValue,
                         String(music.track.map { store.favorites.contains(.music($0)) } ?? false),
                         music.selection?.probe.format.label ?? "", String(music.changingQuality), music.preferences.quality.rawValue,
-                        MusicSoundController.shared.summary]
+                        MusicSoundController.shared.summary, MusicAudioSources(music).revision, music.failure ?? "", String(music.busy)]
             .joined(separator: "|")
         MusicNativePlayer(store: store, showsLyrics: $showsLyrics, video: video, revision: revision).modifier(MusicPlaylistToastHost(bottomPadding: 160))
             .ignoresSafeArea()
@@ -95,6 +95,27 @@ private struct MusicNativePlayer: UIViewControllerRepresentable {
             items.append(UIAction(title: L10n.text(liked ? "Unlike" : "Like"), image: UIImage(systemName: liked ? "heart.fill" : "heart"),
                                   state: liked ? .on : .off) { _ in favorites.toggle(.music(track)) })
         }
+        // Go to Artist and Go to Album, as the song's title and artist open them in Now Playing on iPhone, iPad and Mac:
+        // the player closes and the page is pushed onto the section underneath. Each singer of a duet on their own.
+        if let track = music.track {
+            let open = RouteOpener.underNowPlaying(store)
+            let artists = track.source == nil ? track.separateArtists : []
+            if artists.count == 1, let artist = artists.first {
+                items.append(UIAction(title: L10n.text("Go to Artist"), subtitle: artist, image: MenuIcon.uiImage("music.mic")) { _ in
+                    open(Route { MusicArtistMenu.page(track, artist) })
+                })
+            } else if artists.count > 1 {
+                let each = artists.map { artist in
+                    UIAction(title: artist) { _ in open(Route { MusicArtistMenu.page(track, artist) }) } as UIMenuElement
+                }
+                items.append(UIMenu(title: L10n.text("Go to Artist"), image: MenuIcon.uiImage("music.mic"), children: each))
+            }
+            if MusicAlbumLookup.canLook(track) {
+                items.append(UIAction(title: L10n.text("Go to Album"), subtitle: track.displayAlbum, image: MenuIcon.uiImage("square.stack")) { _ in
+                    open(Route { AnyView(MusicTrackAlbumView(track: track)) })
+                })
+            }
+        }
         // Repeat is for songs; an audiobook's chapters go on to the next (#3907).
         if let queue = music.queue, !queue.tracks.isEmpty, music.offersRepeat {
             let repeats = MusicRepeatMode.allCases.map { mode in
@@ -136,14 +157,19 @@ private struct MusicNativePlayer: UIViewControllerRepresentable {
             }
             items.append(UIMenu(title: L10n.text("Chinese Script"), image: UIImage(systemName: "character"), children: scripts))
         }
-        let channels = MusicChannelsView.rows(music).map { row in
-            let current = row.candidate == music.selection?.candidate && music.failure == nil
-            return UIAction(title: row.candidate.name, subtitle: row.detail, state: current ? .on : .off) { _ in
-                if !current { music.choose(row.candidate) }
+        // The song's audio source, as the sheet on iPhone and Mac shows it: every source in the order they are asked in,
+        // the one playing checked, each with its state and kind.
+        let sources = MusicAudioSources(music)
+        let sourceItems = sources.rows.map { row in
+            let detail = [MusicAudioSources.tag(row), row.unavailable ? row.failedDescription : sources.subtitle(row)].compactMap { $0 }.filter { !$0.isEmpty }
+            return UIAction(title: sources.name(row), subtitle: detail.joined(separator: " · "),
+                            attributes: row.unavailable || (music.busy && !row.isCurrent) ? .disabled : [], state: row.isCurrent ? .on : .off) { _ in
+                if !row.isCurrent, let candidate = row.candidate { music.choose(candidate) }
             } as UIMenuElement
         }
-        if !channels.isEmpty {
-            items.append(UIMenu(title: L10n.text("Channels"), image: UIImage(systemName: "antenna.radiowaves.left.and.right"), children: channels))
+        if !sourceItems.isEmpty {
+            items.append(UIMenu(title: L10n.text("Audio Source"), subtitle: sources.current.map { sources.name($0.candidate) },
+                                image: MenuIcon.uiImage("antenna.radiowaves.left.and.right"), children: sourceItems))
         }
         if let queue = music.queue, queue.tracks.count > 1 {
             let tracks = queue.tracks.enumerated().map { index, track in
@@ -277,7 +303,7 @@ private struct MusicTVBackdrop: View {
     var body: some View {
         ZStack {
             Color.black
-            PosterImage(url: artwork, symbol: "music.note")
+            PosterImage(url: artwork, symbol: nil)
                 .scaleEffect(1.8)
                 .blur(radius: 140)
                 .saturation(1.6)

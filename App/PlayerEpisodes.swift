@@ -38,7 +38,19 @@ struct PlayerSheetPresentation<Sheet: View>: ViewModifier {
     @Environment(Store.self) private var store
 
     func body(content: Content) -> some View {
-        content.sheet(isPresented: $isPresented) { sheet().environment(store) }
+        content.sheet(isPresented: $isPresented) { sheet().environment(store).playerSheetSize() }
+    }
+}
+
+extension View {
+    /// On iPad the player's sheets are page-sized from iOS 18, as Now Playing already is (#3664): with only
+    /// the phone detents a landscape iPad squeezed the picture aside and cut the Done button (#7431).
+    @ViewBuilder fileprivate func playerSheetSize() -> some View {
+        #if os(iOS)
+        if #available(iOS 18, *), UIDevice.current.userInterfaceIdiom == .pad { presentationSizing(.page) } else { self }
+        #else
+        self
+        #endif
     }
 }
 
@@ -61,19 +73,29 @@ struct PlayerEpisodesSheet: View {
     /// The Episodes button's symbol, which the player's wait also shows when another line may be faster.
     static let symbol = "rectangle.stack"
 
-    /// A video of several episodes, or of several lines.
+    /// A video of several episodes, or of several lines. A Cloud Files folder's files count too (#6320): Previous
+    /// and Next already step through them, as they step through a saved show's episodes, but 选集 never offered
+    /// the folder, so a local series could only be walked one file at a time.
     @MainActor static func offered(for channel: Channel, in store: Store) -> Bool {
         if channel.url.scheme == DownloadLibrary.scheme {
             return DownloadLibrary.shared.completedEpisodes(inShowOf: channel.url).count > 1
         }
+        if let folder = store.folder(for: channel) { return folder.files.count > 1 }
         return (store.catalog(for: channel)?.video.episodes.count ?? 0) > 1
     }
 
     /// The episode playing now: the next one may have started by itself while the sheet was open.
     private var playing: Channel {
         store.playing.flatMap {
-            $0.url.scheme == DownloadLibrary.scheme || store.catalog(for: $0) != nil ? $0 : nil
+            $0.url.scheme == DownloadLibrary.scheme || store.folder(for: $0) != nil || store.catalog(for: $0) != nil ? $0 : nil
         } ?? channel
+    }
+
+    /// The episodes' watched marks (#7263), from the playing title's history entry, once per list.
+    private func watchMarks(_ items: [Episode]) -> EpisodeWatchMarks {
+        let context = playing.historyContext
+        let entry = context.flatMap { context in store.playbackHistory.entries.first { $0.id == context.id } }
+        return EpisodeWatchMarks(entry: entry, in: items, playing: context)
     }
 
     private var cachedEpisodes: [DownloadItem] {
@@ -90,6 +112,8 @@ struct PlayerEpisodesSheet: View {
                     } else {
                         Color.clear.onAppear { dismiss() }
                     }
+                } else if let folder = store.folder(for: playing), folder.files.count > 1 {
+                    folderContent(folder)
                 } else if let catalog = store.catalog(for: playing) {
                     content(catalog)
                 } else {
@@ -199,6 +223,76 @@ struct PlayerEpisodesSheet: View {
         .scrollTargetLayout()
     }
 
+    /// A Cloud Files folder's files (#6320), as `cachedContent` lists a saved show's episodes: the folder's name,
+    /// 倒序, pages for a long folder, and the file playing marked. Picking one plays it as the folder's page does,
+    /// resuming where it was left.
+    private func folderContent(_ folder: CloudFilesFolder) -> some View {
+        let items = folder.files
+        let current = playing.historyContext?.episodeID
+        let pages = EpisodePages.pages(count: items.count)
+        let index = current.flatMap { current in items.firstIndex { $0.id == current } }
+        let shownPage = pages.isEmpty ? nil : min(page ?? EpisodePages.page(holding: index, in: pages), pages.count - 1)
+
+        return ScrollView {
+            EpisodePagesColumn {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(folder.name).font(.headline).lineLimit(1)
+                    Text("\(items.count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button { reversesEpisodes.toggle() } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(reversesEpisodes ? Brand.accent : Color.secondary)
+                            .frame(minWidth: 32, minHeight: 32).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.text("Reverse Order"))
+                    .accessibilityLabel(L10n.text("Reverse Order"))
+                    .accessibilityAddTraits(reversesEpisodes ? .isSelected : [])
+                }
+            } tabs: {
+                if let shownPage { pageTabs(pages, shownPage) }
+            } grid: {
+                folderGrid(shownPage.map { Array(items[pages[$0]]) } ?? items, in: folder, current: current)
+            }
+            .padding(16)
+        }
+        .modifier(OpensAtEpisode(current))
+        .id("folder|\(shownPage ?? -1)")
+    }
+
+    private func folderGrid(_ items: [CloudFile], in folder: CloudFilesFolder, current: String?) -> some View {
+        let titles = Dictionary(items.map { ($0.id, EpisodeLabels.displayLabel(EpisodeRow.title($0.name))) },
+                                uniquingKeysWith: { first, _ in first })
+        // Sized as the cached sheet's tiles are (`cachedGrid`).
+        let short = (titles.values.map(\.count).max() ?? 0) <= 6
+        let rows = !short && items.contains { Self.overflowsCard(titles[$0.id] ?? $0.name, withDetail: false) }
+        let wide = short && titles.values.contains { $0.unicodeScalars.contains { $0.value >= 0x2E80 } }
+        let minimum = wide ? Self.wideShortTile : short ? Self.shortTile : Self.longTile
+        let shown = reversesEpisodes ? items.reversed() : items
+        let columns = rows ? [GridItem(.flexible(), alignment: .top)]
+            : [GridItem(.adaptive(minimum: minimum), spacing: 8, alignment: .top)]
+        return LazyVGrid(columns: columns, spacing: 8) {
+            ForEach(shown) { file in
+                let title = titles[file.id] ?? file.name
+                let isCurrent = file.id == current
+                Button {
+                    guard !isCurrent else { dismiss(); return }
+                    picked = true
+                    store.playFile(file, in: folder)
+                } label: {
+                    EpisodeCell(title: title, detail: nil, current: isCurrent, loading: false, compact: short, whole: rows)
+                }
+                .buttonStyle(.plain)
+                .id(file.id)
+                .accessibilityLabel(file.name)
+                .accessibilityAddTraits(isCurrent ? .isSelected : [])
+                .accessibilityIdentifier("player.episodes.folder.\(file.id)")
+            }
+        }
+        .scrollTargetLayout()
+    }
+
     private func content(_ catalog: PlaybackCatalog) -> some View {
         let episodes = catalog.video.episodes
         var seen = Set<String>()
@@ -206,6 +300,7 @@ struct PlayerEpisodesSheet: View {
         let current = playing.historyContext?.episode(in: episodes)
         let flag = selectedFlag.flatMap { flags.contains($0) ? $0 : nil } ?? current?.flag ?? flags.first ?? ""
         let items = episodes.filter { $0.flag == flag }
+        let marks = watchMarks(items)
         // A long series in pages of 50 or 100, opening at the one with the episode playing (#1464).
         let pages = EpisodePages.pages(count: items.count)
         let index = current.flatMap { current in items.firstIndex { $0.id == current.id } }
@@ -233,7 +328,8 @@ struct PlayerEpisodesSheet: View {
                         .font(.footnote).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                grid(shownPage.map { Array(items[pages[$0]]) } ?? items, tiles: tiles, labels: catalog.labels, details: catalog.details, current: current?.id)
+                grid(shownPage.map { Array(items[pages[$0]]) } ?? items, tiles: tiles, labels: catalog.labels, details: catalog.details, current: current?.id,
+                     marks: marks)
             }
             .padding(16)
         }
@@ -278,7 +374,7 @@ struct PlayerEpisodesSheet: View {
     }
 
     private func grid(_ items: [Episode], tiles showsStills: Bool, labels: [Episode.ID: String], details: [Episode.ID: EpisodeFileInfo.Detail],
-                      current: Episode.ID?) -> some View {
+                      current: Episode.ID?, marks: EpisodeWatchMarks) -> some View {
         let stills = tmdb.episodes(items)
         let titles = Dictionary(items.map {
             ($0.id, EpisodeLabels.displayLabel(labels[$0.id] ?? EpisodeRow.title($0.name)))
@@ -307,9 +403,10 @@ struct PlayerEpisodesSheet: View {
                 } label: {
                     if showsStills {
                         TMDBEpisodeTile(name: title, info: stills[episode.id], detail: details[episode.id], current: isCurrent, loading: loading, width: nil,
-                                        backdrops: tmdb.episodeBackdrops)
+                                        backdrops: tmdb.episodeBackdrops, watch: marks.state(episode.id))
                     } else {
-                        EpisodeCell(title: title, detail: details[episode.id], current: isCurrent, loading: loading, compact: short, whole: rows)
+                        EpisodeCell(title: title, detail: details[episode.id], current: isCurrent, loading: loading, compact: short, whole: rows,
+                                    watch: marks.state(episode.id))
                     }
                 }
                 .buttonStyle(.plain)
@@ -438,6 +535,8 @@ private struct EpisodeCell: View {
     let compact: Bool
     /// A row of its own with the whole name, however many lines that takes (within reason), for file names.
     var whole = false
+    /// Watched, or how far it got (#7263): a checkmark and a dimmed name, or a line along the foot.
+    var watch: EpisodeWatchState = .unwatched
     /// A file name that wraps where its parts end. Left alone, Movie.2025.2160p.WEB-DL.H265 is one word that breaks
     /// only at its hyphen, leaving most of a line empty: a line may end after a dot or an underscore, and not at a hyphen.
     static func breakable(_ name: String) -> String {
@@ -448,18 +547,26 @@ private struct EpisodeCell: View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         HStack(spacing: 6) {
             if loading { ProgressView().appControlSize(.small) }
+            else if watch.isWatched { WatchedCheck() }
             VStack(alignment: compact ? .center : .leading, spacing: whole ? 3 : 1) {
                 Text(whole ? Self.breakable(title) : title).lineLimit(whole ? 4 : compact || detail != nil ? 1 : 2)
                     .multilineTextAlignment(compact ? .center : .leading)
                     .fixedSize(horizontal: false, vertical: whole)
                 if let detail { EpisodeFileDetail(detail: detail) }
             }
+            .opacity(watch.isWatched && !current ? 0.6 : 1)
         }
         .font(.subheadline.weight(current ? .semibold : .regular))
         .foregroundStyle(current ? Brand.onAccent : Color.primary)
         .tint(current ? Brand.onAccent : nil)
         .padding(.horizontal, compact ? 8 : 12).padding(.vertical, whole ? 10 : 0)
         .frame(maxWidth: .infinity, minHeight: compact ? 44 : 54, alignment: compact ? .center : .leading)
+        .overlay(alignment: .bottom) {
+            if let progress = watch.progress {
+                EpisodeProgressLine(progress: progress).foregroundStyle(current ? Brand.onAccent : Color.primary)
+                    .padding(.horizontal, compact ? 8 : 12).padding(.bottom, 5)
+            }
+        }
         .glassOrFill(current ? GlassStyle.regular.tint(Brand.accent).interactive() : .regular.interactive(),
                      current ? Brand.accent : Color.primary.opacity(0.06), in: shape)
         .contentShape(shape)

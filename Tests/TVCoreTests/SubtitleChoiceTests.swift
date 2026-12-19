@@ -64,6 +64,33 @@ struct SubtitleChoiceTests {
         #expect(global.match([pgs, ass, srt], in: "new") == 0)
     }
 
+    @Test func theSecondaryChoiceIsKeptApartFromTheMainOne() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        typealias Track = TrackLabel.Option
+        let main = Track(displayName: "中文", language: "zh", title: "简体")
+        let secondary = Track(displayName: "English", language: "en", title: "English SDH")
+        SubtitleChoice.remember(main, for: "show", in: defaults)
+        SubtitleChoice.remember(secondary, for: "show", source: "site", key: SubtitleChoice.secondaryKey, in: defaults)
+        guard case let .track(keptMain) = SubtitleChoice.preference(for: "show", in: defaults),
+              case let .track(keptSecondary) = SubtitleChoice.preference(for: "show",
+                                                                           key: SubtitleChoice.secondaryKey,
+                                                                           in: defaults) else {
+            Issue.record("Expected both choices kept"); return
+        }
+        #expect(keptMain.name == "简体")
+        #expect(keptSecondary.name == "English SDH")
+        // Turning the secondary off leaves the main choice, and forgets the secondary's source and last
+        // records, so the next title does not turn it back on (#7296).
+        SubtitleChoice.remember(nil, for: "show", source: "site", key: SubtitleChoice.secondaryKey, in: defaults)
+        #expect(SubtitleChoice.preference(for: "show", key: SubtitleChoice.secondaryKey, in: defaults) == .off)
+        #expect(SubtitleChoice.preference(for: "show", in: defaults) == .track(keptMain))
+        #expect(SubtitleChoice.preference(for: "new", source: "site",
+                                          key: SubtitleChoice.secondaryKey, in: defaults) == nil)
+        #expect(SubtitleChoice.preference(for: "new", key: SubtitleChoice.secondaryKey, in: defaults) == nil)
+    }
+
     @Test func theChoiceIsKeptAcrossLaunches() throws {
         let defaults = try #require(UserDefaults(suiteName: "SubtitleChoiceTests"))
         defaults.removePersistentDomain(forName: "SubtitleChoiceTests")

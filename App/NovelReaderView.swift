@@ -1,10 +1,49 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import ImageIO
+import CoreGraphics
 import TVCore
 #if os(iOS)
 import PhotosUI
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
+
+/// One imported illustration in the scroll reader. The chapter's pictures are decoded off the main thread before
+/// it shows (`NovelIllustrations.prepare`); one let go since is decoded again off the main thread. A missing or
+/// broken picture leaves a small caption instead of failing the chapter.
+struct NovelChapterImage: View {
+    let image: NovelContentImage
+    let book: NovelBook
+    @State private var cgImage: CGImage?
+
+    init(image: NovelContentImage, book: NovelBook) {
+        self.image = image; self.book = book
+        _cgImage = State(initialValue: NovelIllustrations.cached(book, file: image.file))
+    }
+
+    var body: some View {
+        Group {
+            if let cgImage {
+                Image(decorative: cgImage, scale: 1)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+            } else if let size = NovelIllustrations.size(book, file: image.file) {
+                // Being decoded again: its room is kept, so the lines below don't jump.
+                Color.clear.aspectRatio(size, contentMode: .fit).frame(maxWidth: .infinity)
+            } else if !image.alt.isEmpty {
+                Text(image.alt).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            }
+        }
+        .task(id: image.file) {
+            guard cgImage == nil else { return }
+            let book = book, file = image.file
+            cgImage = await Task.detached(priority: .userInitiated) { NovelIllustrations.decode(book, file: file) }.value
+        }
+    }
+}
 
 // The reader follows Readest's page (github.com/readest/readest): pages that fit the screen exactly, justified text
 // with indented paragraphs, the chapter's title small in the top margin and how far the chapter goes at the foot,
@@ -20,9 +59,37 @@ struct NovelLine: Identifiable, Hashable {
     let heading: Bool
     /// The rest of a long paragraph cut into pieces: no indent, no gap above.
     let continued: Bool
+    /// An EPUB illustration this line stands for; `text` is the one-character marker. Nil for ordinary text.
+    var image: NovelContentImage? = nil
 }
 
 #if os(iOS)
+/// SwiftUI's full-screen presentation can retain an old status-bar preference until its hosting controllers refresh.
+private struct NovelStatusBarRefresh: UIViewControllerRepresentable {
+    let hidden: Bool
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let controller = UIViewController()
+        controller.view.isUserInteractionEnabled = false
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIViewController, context: Context) {
+        guard context.coordinator.hidden != hidden else { return }
+        context.coordinator.hidden = hidden
+        DispatchQueue.main.async { [weak controller] in
+            var current = controller
+            while let viewController = current {
+                viewController.setNeedsStatusBarAppearanceUpdate()
+                current = viewController.parent
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var hidden: Bool? }
+}
+
 private struct NovelScrollRequest: Equatable {
     let id = UUID()
     let line: String
@@ -67,6 +134,8 @@ struct NovelPageKey: Equatable {
     private(set) var place: NovelPlace?
     @ObservationIgnored private var paged: [Int: NovelPages] = [:]
     @ObservationIgnored private var pagedKey: NovelPageKey?
+    /// Goes up when pages set without some of their pictures are set again with them.
+    private var pictureRound = 0
 
     // Scroll layout: the chapters shown one after another; reading on appends the next one.
     private(set) var lines: [NovelLine] = []
@@ -145,6 +214,8 @@ struct NovelPageKey: Equatable {
     func load(_ index: Int, refresh: Bool = false) async throws -> NovelContent {
         if !refresh, let content = contents[index] { return content }
         let source = try await NovelBooks.shared.content(book, chapters: chapters, index: index, refresh: refresh)
+        // An imported EPUB's pictures are decoded off the main thread before the chapter is laid out (#6931).
+        await NovelIllustrations.prepare(book, source)
         if refresh { paged[index] = nil }
         lineStarts[index] = nil
         fetched[index] = source
@@ -237,12 +308,34 @@ struct NovelPageKey: Equatable {
 
     /// A chapter laid out for `key`, set on first use and kept while the key holds.
     func pages(_ chapter: Int, _ key: NovelPageKey) -> NovelPages? {
+        _ = pictureRound
         if key != pagedKey { paged = [:]; pagedKey = key }
         if let pages = paged[chapter] { return pages }
         guard let content = contents[chapter] else { return nil }
-        let pages = NovelPages(chapter: chapter, text: key.style.text(content), column: CGSize(width: key.width, height: key.height), columns: key.columns)
+        // Pictures were decoded as the chapter arrived; each is fitted inside one page (#6931).
+        var pictures: [String: CGImage] = [:], gone: [String] = []
+        for image in content.images ?? [] {
+            if let picture = NovelIllustrations.cached(book, file: image.file) { pictures[image.file] = picture }
+            else if NovelIllustrations.size(book, file: image.file) != nil { gone.append(image.file) }
+        }
+        let pages = set(content, chapter: chapter, pictures: pictures, key)
         paged[chapter] = pages
+        if !gone.isEmpty {
+            // Some were let go since, e.g. in the background: their room is kept, and they are decoded again (#7439).
+            Task { [pictures] in
+                let back = await NovelIllustrations.pictures(book, files: gone)
+                guard paged[chapter] === pages else { return }
+                paged[chapter] = set(content, chapter: chapter, pictures: pictures.merging(back) { $1 }, key)
+                pictureRound += 1
+            }
+        }
         return pages
+    }
+
+    private func set(_ content: NovelContent, chapter: Int, pictures: [String: CGImage], _ key: NovelPageKey) -> NovelPages {
+        let column = CGSize(width: key.width, height: key.height)
+        let text = key.style.text(content, decoded: { pictures[$0] }, size: { [book] in NovelIllustrations.size(book, file: $0) }, fit: column)
+        return NovelPages(chapter: chapter, text: text, column: column, columns: key.columns)
     }
 
     /// The place one screen on or back; nil at the book's ends, or while the neighbouring chapter isn't fetched.
@@ -501,7 +594,15 @@ struct NovelPageKey: Equatable {
     /// text inside one.
     static func lines(_ content: NovelContent, chapter: Int) -> [NovelLine] {
         var lines = [NovelLine(id: "\(chapter)-h", chapter: chapter, offset: 0, text: content.title, heading: true, continued: false)]
+        var imageIndex = 0
         for paragraph in NovelTypeStyle.paragraphs(content) {
+            if NovelContent.isImageMarker(paragraph) {
+                let image = content.images.flatMap { imageIndex < $0.count ? $0[imageIndex] : nil }
+                imageIndex += 1
+                lines.append(NovelLine(id: "\(chapter)-\(lines.count)", chapter: chapter, offset: lines.count,
+                                       text: paragraph, heading: false, continued: false, image: image))
+                continue
+            }
             for (piece, text) in pieces(paragraph).enumerated() {
                 lines.append(NovelLine(id: "\(chapter)-\(lines.count)", chapter: chapter, offset: lines.count, text: text, heading: false, continued: piece > 0))
             }
@@ -669,7 +770,8 @@ struct NovelReaderView: View {
     }
     private var style: NovelTypeStyle {
         NovelTypeStyle(fontSize: store.fontSize, lineHeight: store.lineHeight, font: store.font, text: colors.text, fontsReady: fonts.generation,
-                       paragraphSpacing: store.paragraphSpacing, script: store.script)
+                       paragraphSpacing: store.paragraphSpacing, script: store.script,
+                       dialogue: .current)
     }
     private var lineHeight: CGFloat { store.fontSize * store.lineHeight }
     #if os(tvOS)
@@ -698,8 +800,9 @@ struct NovelReaderView: View {
             await readAutomatically()
         }
         #if os(iOS)
-        .statusBarHidden(!chrome)
+        .statusBarHidden(!chrome && !store.alwaysShowStatusBar)
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
+        .background(NovelStatusBarRefresh(hidden: !chrome && !store.alwaysShowStatusBar))
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         #endif
@@ -926,7 +1029,7 @@ struct NovelReaderView: View {
     private func curlPager(_ place: NovelPlace, frame: NovelPageFrame, key: NovelPageKey) -> some View {
         // Hosted pages don't inherit the reader's environment: they get its text colour and appearance here.
         let colors = colors, dark = dark
-        return NovelCurlPager(place: place, key: key, request: curlRequest,
+        return NovelCurlPager(place: place, key: key, request: curlRequest, paper: colors.background,
                               step: { model.step(from: $0, forward: $1, key: key) },
                               page: { AnyView(page($0, frame: frame, key: key).foregroundStyle(colors.text).environment(\.colorScheme, dark ? .dark : .light)) },
                               moved: { model.move(to: $0) },
@@ -1075,9 +1178,11 @@ struct NovelReaderView: View {
             return
         }
         if store.pageTurn == .pages {
-            if location.x < size.width * 0.3 { turn(forward: false) }
-            else if location.x > size.width * 0.7 { turn(forward: true) }
-            else { withAnimation(.smooth(duration: 0.2)) { chrome = true } }
+            switch NovelTapTurnHitTest.pagedDirection(location: location, size: size, mode: store.tapTurnMode) {
+            case .previous: turn(forward: false)
+            case .next: turn(forward: true)
+            case nil: withAnimation(.smooth(duration: 0.2)) { chrome = true }
+            }
         } else {
             if location.y < size.height * 0.3 { turn(forward: false) }
             else if location.y > size.height * 0.7 { turn(forward: true) }
@@ -1276,9 +1381,12 @@ struct NovelReaderView: View {
         #endif
     }
 
-    /// A line's text with the part being read aloud marked.
+    /// A line's text with the part being read aloud marked and quoted dialogue coloured.
     private func marked(_ text: String, line: NovelLine, indent: Int) -> AttributedString {
         var result = AttributedString(text)
+        if NovelDialogueHighlight.enabled && !line.heading {
+            Self.colorDialogue(in: &result, text: text)
+        }
         guard readAloud.isReading(model), let part = model.highlight(in: line, utterance: readAloud.current),
               let range = Range(NSRange(location: part.location + indent, length: part.length), in: text),
               let marked = Range(range, in: result) else { return result }
@@ -1286,8 +1394,40 @@ struct NovelReaderView: View {
         return result
     }
 
+    /// Applies the shared dialogue palette to a SwiftUI `AttributedString` line. Detection is UTF-16 based; convert
+    /// each one-character NSRange back into a SwiftUI `Range` so the colour lands on the glyph, not a byte offset.
+    private static func colorDialogue(in attributed: inout AttributedString, text: String) {
+        let ns = text as NSString
+        let mode = NovelDialogueHighlight.mode
+        let palette = NovelDialogueHighlight.colors
+        for span in NovelDialogueHighlight.ranges(in: ns) {
+            guard let swiftRange = Range(span, in: text) else { continue }
+            switch mode {
+            case .single:
+                if let c = NovelDialogueHighlight.color(at: 0, palette: palette),
+                   let run = Range(swiftRange, in: attributed) {
+                    attributed[run].foregroundColor = Color(red: Double(c.r), green: Double(c.g), blue: Double(c.b))
+                }
+            case .gradient:
+                let characters = Array(text[swiftRange].indices)
+                for (i, charIndex) in characters.enumerated() {
+                    let fraction = characters.count <= 1 ? 0 : Double(i) / Double(characters.count - 1)
+                    if let c = NovelDialogueHighlight.color(at: fraction, palette: palette),
+                       let run = Range(charIndex..<text.index(after: charIndex), in: attributed) {
+                        attributed[run].foregroundColor = Color(red: Double(c.r), green: Double(c.g), blue: Double(c.b))
+                    }
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func lineView(_ line: NovelLine, font: Font) -> some View {
-        if line.heading {
+        if let image = line.image {
+            NovelChapterImage(image: image, book: model.book)
+                .padding(.vertical, store.fontSize * 0.8)
+                .frame(maxWidth: .infinity)
+                .id(line.id)
+        } else if line.heading {
             Text(marked(line.text, line: line, indent: 0))
                 .font(font)
                 .lineSpacing(store.fontSize * 0.3)
@@ -1704,6 +1844,7 @@ struct NovelReaderView: View {
             }
             adjusterRow(L10n.text("Side Margins"), value: $store.margin, range: NovelStore.marginRange, step: 2) { "\(Int($0))" }
             adjusterRow(L10n.text("Top & Bottom"), value: $store.verticalMargin, range: NovelStore.verticalMarginRange, step: marginStep) { "\(Int($0))" }
+            dialogueHighlightSettings
             // #1007: chapters in Traditional or Simplified characters, converted as they arrive.
             pickerRow(L10n.text("Chinese Script"), selection: Binding(get: { store.script }, set: { store.script = $0; model.reconvert() })) {
                 Text(L10n.text("Original Text")).tag(NovelScript.original)
@@ -1726,6 +1867,13 @@ struct NovelReaderView: View {
                 settingLabel(L10n.text("Tap to Turn Pages"))
                 Toggle(L10n.text("Tap to Turn Pages"), isOn: $store.tapToTurn).labelsHidden()
                 Spacer(minLength: 0)
+            }
+            if store.tapToTurn, store.pageTurn == .pages {
+                pickerRow(L10n.text("Tap Turn Direction"), selection: $store.tapTurnMode) {
+                    ForEach(NovelTapTurnMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
             }
             #endif
             // Chosen with no custom font on this device, the text is in the system font.
@@ -1820,6 +1968,120 @@ struct NovelReaderView: View {
         .accessibilityIdentifier("novel.font.remove")
     }
     #endif
+
+    /// Quoted-dialogue highlighting: a switch, solid/gradient choice and an editable palette. Everything it reads and
+    /// writes lives in `NovelDialogueHighlight`, the single source of truth both readers use to colour dialogue.
+    @ViewBuilder
+    private var dialogueHighlightSettings: some View {
+        #if os(tvOS)
+        // No DisclosureGroup on tvOS: the rows sit in the panel as they are.
+        dialogueHighlightRows
+        #else
+        DisclosureGroup {
+            dialogueHighlightRows
+        } label: {
+            Text(L10n.text("Dialogue Highlight")).font(.caption).opacity(0.75)
+        }
+        #endif
+    }
+
+    private var dialogueHighlightRows: some View {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    settingLabel(L10n.text("Dialogue Highlight"))
+                    Toggle(L10n.text("Dialogue Highlight"), isOn: Binding(
+                        get: { NovelDialogueHighlight.enabled },
+                        set: { NovelDialogueHighlight.enabled = $0; model.reconvert() }
+                    )).labelsHidden()
+                    Spacer(minLength: 0)
+                }
+                // Solid/gradient, then the palette as swatches with a remove button and an add row.
+                HStack(spacing: 12) {
+                    settingLabel(L10n.text("Mode"))
+                    Picker(L10n.text("Mode"), selection: Binding(
+                        get: { NovelDialogueHighlight.mode },
+                        set: { NovelDialogueHighlight.mode = $0; model.reconvert() }
+                    )) {
+                        Text(L10n.text("Single Color")).tag(NovelDialogueHighlight.Mode.single)
+                        Text(L10n.text("Gradient")).tag(NovelDialogueHighlight.Mode.gradient)
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    #if os(tvOS)
+                    Color.clear.frame(width: largeAWidth, height: 1)
+                    #endif
+                }
+                ForEach(Array(NovelDialogueHighlight.colors.indices), id: \.self) { index in
+                    let hex = NovelDialogueHighlight.colors[index]
+                    HStack(spacing: 12) {
+                        Text("\(L10n.text("Color")) \(index + 1)")
+                            .font(.caption).opacity(0.75).frame(width: labelWidth, alignment: .leading)
+                        #if os(tvOS)
+                        // ColorPicker is unavailable on tvOS: a swatch cycles the built-in palette instead.
+                        Button {
+                            var palette = NovelDialogueHighlight.colors
+                            let current = NovelDialogueHighlight.defaultColors.firstIndex(of: hex) ?? -1
+                            palette[index] = NovelDialogueHighlight.defaultColors[(current + 1) % NovelDialogueHighlight.defaultColors.count]
+                            NovelDialogueHighlight.colors = palette
+                            model.reconvert()
+                        } label: {
+                            if let rgb = NovelDialogueHighlight.rgb(hex) {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color(red: Double(rgb.r), green: Double(rgb.g), blue: Double(rgb.b)))
+                                    .frame(width: 44, height: 30)
+                            }
+                        }.buttonStyle(.plain)
+                        #else
+                        if let rgb = NovelDialogueHighlight.rgb(hex) {
+                            ColorPicker("", selection: Binding(
+                                get: { Color(red: Double(rgb.r), green: Double(rgb.g), blue: Double(rgb.b)) },
+                                set: { updated in
+                                    var palette = NovelDialogueHighlight.colors
+                                    palette[index] = Self.hex(updated)
+                                    NovelDialogueHighlight.colors = palette
+                                    model.reconvert()
+                                }
+                            )).labelsHidden().frame(width: 44, height: 30)
+                        }
+                        #endif
+                        Spacer(minLength: 0)
+                        Button {
+                            var palette = NovelDialogueHighlight.colors
+                            palette.remove(at: index)
+                            NovelDialogueHighlight.colors = palette
+                            model.reconvert()
+                        } label: {
+                            Image(systemName: "minus.circle").foregroundStyle(colors.text.opacity(0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(L10n.text("Remove")) \(L10n.text("Color")) \(index + 1)")
+                    }
+                }
+                if NovelDialogueHighlight.colors.count < NovelDialogueHighlight.maxColors {
+                    Button {
+                        var palette = NovelDialogueHighlight.colors
+                        palette.append(NovelDialogueHighlight.defaultColors[palette.count % NovelDialogueHighlight.defaultColors.count])
+                        NovelDialogueHighlight.colors = palette
+                        model.reconvert()
+                    } label: {
+                        Label(L10n.text("Add Color"), systemImage: "plus.circle")
+                            .font(.caption).foregroundStyle(colors.text.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 6)
+    }
+
+    /// A SwiftUI `Color` as `#RRGGBB` for the shared palette.
+    private static func hex(_ color: Color) -> String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        #if os(macOS)
+        NSColor(color).usingColorSpace(.deviceRGB)?.getRed(&r, green: &g, blue: &b, alpha: &a)
+        #else
+        UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+        #endif
+        return String(format: "#%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
+    }
 
     private func settingLabel(_ title: String) -> some View {
         Text(title).font(.caption).opacity(0.75).lineLimit(1).frame(width: labelWidth, alignment: .leading)
@@ -1967,6 +2229,14 @@ struct NovelReaderView: View {
             colorRow(L10n.text("Page Color"), NovelPageColor.allCases.map { choice in
                 (choice.title, colors.text, choice.color ?? pair.background, store.pageColor == choice, { store.pageColor = choice })
             })
+            #if os(iOS)
+            // Off by default: the status bar shows with the controls only, as before.
+            HStack(spacing: 12) {
+                Text(L10n.text("Always Show Status Bar")).font(.caption).opacity(0.75).lineLimit(1)
+                Spacer(minLength: 0)
+                Toggle(L10n.text("Always Show Status Bar"), isOn: $store.alwaysShowStatusBar).labelsHidden()
+            }
+            #endif
             #if !os(tvOS)
             backgroundSettings
             #endif
@@ -2226,19 +2496,50 @@ private struct NovelNativeColumn: UIViewRepresentable {
             cell.textTop = padding.top
             cell.textBottom = padding.bottom
             cell.setNeedsLayout()
+            restorePicture(of: line, at: indexPath, in: tableView)
             return cell
+        }
+
+        /// A picture let go since its chapter arrived, e.g. in the background, is decoded again and drawn in the room
+        /// its row kept (#7439).
+        private func restorePicture(of line: NovelLine, at path: IndexPath, in table: UITableView) {
+            let book = column.model.book
+            guard let file = line.image?.file, NovelIllustrations.cached(book, file: file) == nil,
+                  NovelIllustrations.size(book, file: file) != nil else { return }
+            Task { [weak self, weak table] in
+                guard let picture = await NovelIllustrations.pictures(book, files: [file])[file], let self, let table,
+                      rows.indices.contains(path.row), rows[path.row] == line else { return }
+                (table.cellForRow(at: path) as? Cell)?.paragraph.attributedText = text(for: line, picture: picture)
+            }
         }
 
         private func padding(for line: NovelLine) -> (top: CGFloat, bottom: CGFloat) {
             let size = column.style.fontSize
             if line.heading {
-                return (size * (line.chapter == rows.first?.chapter ? 1.2 : 3), size * 1.8)
+                // The first chapter's heading sits at the column's top, under the controls bar (4 + 40 + 22 pt
+                // with its fade) past the column's 12 pt top margin: at 1.2× the font size its first line ran
+                // under the buttons and the fade (#6625). 54 pt of padding puts it clear of the bar.
+                let top = line.chapter == rows.first?.chapter ? max(size * 1.2, 54) : size * 3
+                return (top, size * 1.8)
             }
             return (line.continued ? max(0, size * (column.style.lineHeight - 1.3))
                                   : size * (column.style.paragraphSpacing + 0.15), 0)
         }
 
-        private func text(for line: NovelLine) -> NSAttributedString {
+        private func text(for line: NovelLine, picture: CGImage? = nil) -> NSAttributedString {
+            if let image = line.image {
+                let result = NSMutableAttributedString()
+                // Decoded off the main thread as the chapter arrived (`NovelIllustrations.prepare`).
+                let book = column.model.book
+                if let attachment = NovelTypeStyle.imageAttachment(picture ?? NovelIllustrations.cached(book, file: image.file),
+                                                                  size: NovelIllustrations.size(book, file: image.file),
+                                                                  fit: CGSize(width: max(1, column.width - 8), height: .greatestFiniteMagnitude)) {
+                    result.append(NSAttributedString(attachment: attachment))
+                } else if !image.alt.isEmpty {
+                    result.append(NSAttributedString(string: image.alt, attributes: [.font: bodyFont]))
+                }
+                return result
+            }
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineSpacing = line.heading ? column.style.fontSize * 0.3
                 : max(0, column.style.fontSize * (column.style.lineHeight - 1.3))
@@ -2248,6 +2549,10 @@ private struct NovelNativeColumn: UIViewRepresentable {
                 attributes: [.font: line.heading ? headingFont : bodyFont, .paragraphStyle: paragraph,
                              .foregroundColor: UIColor(column.style.text)]
             )
+            if NovelDialogueHighlight.enabled && !line.heading {
+                NovelTypeStyle.highlightDialogue(in: result, from: 0,
+                                                 style: .current)
+            }
             if let part = column.model.highlight(in: line, utterance: column.highlight) {
                 result.addAttribute(.backgroundColor, value: column.highlightColor, range: NSRange(location: part.location + indent, length: part.length))
             }
@@ -2577,7 +2882,7 @@ extension NovelReaderContents {
                     .accessibilityIdentifier("novel.reader.bookmark." + bookmark.id.uuidString)
                     .contextMenu {
                         Button(role: .destructive) { store.removeBookmark(bookmark.id, from: model.book) } label: {
-                            Label(L10n.text("Remove Bookmark"), systemImage: "trash")
+                            Label(L10n.text("Remove Bookmark"), menuIcon: "trash")
                         }
                     }
                     #if !os(tvOS)

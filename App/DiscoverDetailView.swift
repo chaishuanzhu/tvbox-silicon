@@ -35,6 +35,12 @@ struct DiscoverDetailView: View {
     @State private var airCalendarShown = false
     /// The title on the viewer's sources, searched while the page is on screen.
     @State private var sources: DiscoverSources?
+    #if os(tvOS)
+    /// Whether the page plays its trailer behind the title by itself (#6905).
+    @StoredSetting("discover.autoplayTrailers") private var autoplaysTrailers = true
+    #endif
+    /// Whether the page searches the viewer's sources by itself when it opens (#6742).
+    @StoredSetting("discover.autoSearchSources") private var autoSearchesSources = true
     #if !os(tvOS)
     /// The Copy Title button hides until the title is tapped, then fades away by itself.
     @State private var copyShown = false
@@ -197,7 +203,7 @@ struct DiscoverDetailView: View {
         #endif
         .modifier(DiscoverAirCalendarPresentation(isPresented: $airCalendarShown, schedule: airing, show: followItem))
         #if !os(tvOS)
-        .sheet(isPresented: $recommendShown) { RecommendSheet(item: followItem) }
+        .sheet(isPresented: $recommendShown, onDismiss: reloadNotes) { RecommendSheet(item: followItem) }
         #endif
         .modifier(DiscoverToastHost(active: !airCalendarShown))
         .sheet(isPresented: $overviewShown) {
@@ -256,6 +262,8 @@ struct DiscoverDetailView: View {
             if let trailer = details?.trailer { DiscoverTVTrailerScreen(trailer: trailer) }
         }
         .fullScreenCover(isPresented: $tvOverviewShown) { tvOverviewScreen }
+        // Full screen, as the TV's other covers: a sheet on a pushed page hangs tvOS 27.
+        .fullScreenCover(isPresented: $recommendShown, onDismiss: reloadNotes) { RecommendSheet(item: followItem) }
         #elseif os(iOS)
         // The movie player, full screen: SwiftUI's VideoPlayer in a sheet had no full screen, Fill or speed (#300).
         .fullScreenCover(isPresented: $trailerShown) {
@@ -293,6 +301,7 @@ struct DiscoverDetailView: View {
                             if !details.genres.isEmpty { genreRail(details) }
                             if let images = details.stills, !images.isEmpty { stillRail(images) }
                             if details.trailer != nil { trailerCard }
+                            if !model.notes.notes.isEmpty { TitleNotesSection(item: followItem, model: model.notes) }
                             facts(details)
                             if let recommendations = details.recommendations, !recommendations.isEmpty { related(recommendations) }
                             Link(destination: details.link) { Label(L10n.text("View on TMDB"), systemImage: "arrow.up.right.square") }
@@ -326,9 +335,9 @@ struct DiscoverDetailView: View {
                 let link = details?.link ?? URL(string: "https://www.themoviedb.org/\(item.mediaType.rawValue)/\(item.id)")!
                 if AccountStore.shared.signedIn {
                     Menu {
-                        Button { recommendShown = true } label: { Label(L10n.text("Recommend"), systemImage: "quote.bubble") }
+                        Button { recommendShown = true } label: { Label(L10n.text("Recommend"), menuIcon: "quote.bubble") }
                             .accessibilityIdentifier("discover.detail.recommend")
-                        ShareLink(item: link) { Label(L10n.text("Share Link"), systemImage: "link") }
+                        ShareLink(item: link) { Label(L10n.text("Share Link"), menuIcon: "link") }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                     }
@@ -341,6 +350,11 @@ struct DiscoverDetailView: View {
             }
         }
         #endif
+    }
+
+    /// After Recommend closes, the notes row asks again, so a note just written, changed or removed shows there.
+    private func reloadNotes() {
+        Task { await model.notes.load(followItem.key, reload: true) }
     }
 
     private func identity(width: CGFloat) -> some View {
@@ -372,6 +386,14 @@ struct DiscoverDetailView: View {
                             .glassSurface(.regular, in: Circle())
                     }.buttonStyle(.plain).accessibilityLabel(L10n.text("Trailer"))
                         .accessibilityIdentifier("discover.detail.playTrailer")
+                }
+                // Write a note about it: the Recommend page, one tap from the title (the Share menu has it too).
+                if AccountStore.shared.signedIn {
+                    Button { recommendShown = true } label: {
+                        Image(systemName: "quote.bubble").font(.system(size: 20, weight: .semibold)).frame(width: 54, height: 54)
+                            .glassSurface(.regular, in: Circle())
+                    }.buttonStyle(.plain).help(L10n.text("Recommend")).accessibilityLabel(L10n.text("Recommend"))
+                        .accessibilityIdentifier("discover.detail.recommendButton")
                 }
                 if item.mediaType == .tv { DiscoverFollowButton(item: followItem) }
                 else if item.mediaType == .movie { DiscoverFavoriteButton(item: followItem) }
@@ -451,7 +473,7 @@ struct DiscoverDetailView: View {
                 .accessibilityIdentifier(doubanScore == nil ? "rating.\(item.key)" : "rating.douban.\(item.key)")
                 #if !os(tvOS)
                 .contextMenu {
-                    if doubanScore != nil { Button(L10n.text("Match Douban Title"), systemImage: "link") { editingDouban = true } }
+                    if doubanScore != nil { Button(L10n.text("Match Douban Title"), menuIcon: "link") { editingDouban = true } }
                 }
                 #endif
             // A match with too few ratings has no score (#2901): the page showed nothing different
@@ -533,6 +555,8 @@ struct DiscoverDetailView: View {
         Button {
             episode = nil
             if store.subscription == nil { store.section = .settings }
+            // With automatic search off, the first tap starts the search on this page, where its results show (#6742).
+            else if !autoSearchesSources, sources == nil { startSources(manual: true) }
             else { store.searchVideos(searchName) }
         } label: {
             // One line in every language: the round buttons beside it leave it room; shrinking a little is the last resort.
@@ -547,8 +571,11 @@ struct DiscoverDetailView: View {
     /// The title's sources start searching when the page shows, with a subscription to search, and pause when it goes
     /// or a video plays over it.
     /// A page opened with only the title's id (a link) has no name to search for until its details are in.
-    private func startSources() {
+    private func startSources(manual: Bool = false) {
         guard onScreen, store.playing == nil else { return }
+        // With automatic search off, the sources wait until Search Sources is tapped (#6742). A search already
+        // started on this page carries on as before.
+        guard autoSearchesSources || manual || sources != nil else { return }
         guard store.subscription != nil else {
             stopSources()
             sources = nil
@@ -580,8 +607,42 @@ struct DiscoverDetailView: View {
                 }
             }
         } else {
+            // With automatic search off, the search waits here behind Search Sources, where its results will show:
+            // the button at the top may be Continue Playing instead (#6742).
+            if !autoSearchesSources, store.subscription != nil, !followItem.name.isEmpty {
+                waitingForSearch
+            } else {
+                catalogEpisodes()
+            }
+        }
+    }
+
+    private var waitingForSearch: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L10n.text("Episodes")).font(.title3.weight(.semibold))
+                Button { startSources(manual: true) } label: {
+                    Label(L10n.text("Search Sources"), systemImage: "magnifyingglass")
+                }
+                #if os(tvOS)
+                .glassPill()
+                #else
+                .controlButton()
+                #endif
+                .accessibilityIdentifier("discover.sources.start")
+            }
+            .padding(.horizontal, episodesInset)
             catalogEpisodes()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var episodesInset: CGFloat {
+        #if os(tvOS)
+        DiscoverLayout.gutter
+        #else
+        20
+        #endif
     }
 
     @ViewBuilder private func catalogSeasonMenu(_ current: Int?) -> some View {
@@ -599,7 +660,7 @@ struct DiscoverDetailView: View {
         Menu {
             ForEach(seasons, id: \.number) { value in
                 Button { seasonNumber = value.number } label: {
-                    if current == value.number { Label(value.name, systemImage: "checkmark") } else { Text(value.name) }
+                    if current == value.number { Label(value.name, menuIcon: "checkmark") } else { Text(value.name) }
                 }
             }
         } label: {
@@ -770,10 +831,10 @@ struct DiscoverDetailView: View {
     private func related(_ items: [TMDBMatch.Candidate]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             heading(L10n.text("You May Like"))
-            DiscoverRail(arrowCenter: 87) {
-                LazyHStack(alignment: .top, spacing: 13) {
+            DiscoverRail(arrowCenter: DiscoverLayout.posterMiddle) {
+                LazyHStack(alignment: .top, spacing: DiscoverLayout.spacing) {
                     ForEach(items, id: \.key) { candidate in
-                        RouteLink { DiscoverDetailView(item: candidate.catalogItem) } label: { DiscoverTile(item: candidate.catalogItem).frame(width: 116) }.tmdbCardButton()
+                        RouteLink { DiscoverDetailView(item: candidate.catalogItem) } label: { DiscoverTile(item: candidate.catalogItem).frame(width: DiscoverLayout.posterWidth) }.tmdbCardButton()
                     }
                 }.padding(.horizontal, 20)
             }
@@ -830,8 +891,13 @@ struct DiscoverDetailView: View {
     var loading = true
     var failed = false
     var scrollY: CGFloat = 0
+    /// The notes people wrote on the title (App/DiscoverTitleNotes.swift), asked for alongside its details.
+    let notes = TitleNotesModel()
+    @ObservationIgnored private var notesLoad: Task<Void, Never>?
     func load(_ item: TMDBCatalog.Item) async {
         details = nil; paint = nil
+        notesLoad?.cancel()
+        notesLoad = Task { [notes] in await notes.load(item.key) }
         loading = true; failed = false
         defer { loading = false }
         do {
@@ -1041,7 +1107,7 @@ private struct DiscoverSeasonPicker: View {
             // it, and its episodes open in the music player, so those sources are not asked (#2293). Sources
             // left out of search aren't asked here either (#1552).
             search.search(keyword, config: config) { [store] site in
-                store.leftOutOfSearch(site, origin: config.origin) || AudioSources.isCandidate(site)
+                store.leftOutOfSearch(site, origin: config.origin) || AudioSources.isCandidate(site, origin: config.origin)
             }
             // Answered from the model's own cache, the results are in already.
             for result in search.results { absorb(result) }
@@ -1357,13 +1423,15 @@ private struct DiscoverSourcePicker: View {
 }
 
 private struct DiscoverDetailBackground: View {
+    /// Whether the page plays its trailer by itself (#6905).
+    @StoredSetting("discover.autoplayTrailers") private var autoplaysTrailers = true
     let model: DiscoverDetailModel
     let width: CGFloat
     let height: CGFloat
     let active: Bool
     var body: some View {
         DiscoverBackdrop(paint: model.paint, width: width, heroHeight: height, scrollY: model.scrollY,
-                         trailer: model.details?.trailer, playsTrailer: active && model.scrollY < height * 0.35)
+                         trailer: model.details?.trailer, playsTrailer: autoplaysTrailers && active && model.scrollY < height * 0.35)
     }
 }
 private struct DiscoverDetailScroll: ViewModifier {
@@ -1515,6 +1583,7 @@ extension DiscoverDetailView {
                     if details.crew.contains(where: { $0.profile != nil }) { tvPeople(details.crew, title: L10n.text("Crew")) }
                     if !details.genres.isEmpty { tvGenres(details) }
                     if let images = details.stills, !images.isEmpty { tvStills(images) }
+                    if !model.notes.notes.isEmpty { TitleNotesSection(item: followItem, model: model.notes) }
                     if let recommendations = details.recommendations, !recommendations.isEmpty { tvRelated(recommendations) }
                 }
             }.padding(.bottom, 90)
@@ -1530,7 +1599,7 @@ extension DiscoverDetailView {
     }
 
     private var tvPlaysTrailer: Bool {
-        onScreen && scenePhase == .active && !tvScrolled && !trailerShown && !searchShown && !tvOverviewShown && episode == nil && still == nil
+        autoplaysTrailers && onScreen && scenePhase == .active && !tvScrolled && !trailerShown && !searchShown && !tvOverviewShown && episode == nil && still == nil
     }
 
     private var tvBackdrop: some View {
@@ -1567,7 +1636,7 @@ extension DiscoverDetailView {
                     }
                     .buttonStyle(DiscoverTVActionStyle(height: 82, font: 30))
                     .accessibilityIdentifier("discover.findSources")
-                    HStack(spacing: 7) {
+                    HStack(spacing: 6) {
                         if details?.trailer != nil {
                             tvIconButton("play.rectangle", "Trailer", "discover.detail.playTrailer") { trailerShown = true }
                         }
@@ -1580,6 +1649,9 @@ extension DiscoverDetailView {
                             let favorited = store.followedTitles.contains(item.id)
                             tvIconButton(favorited ? "star.fill" : "star", favorited ? "Remove from Favorites" : "Add to Favorites",
                                          "discover.detail.favorite") { DiscoverFollowing.toggleFavorite(followItem, in: store) }
+                        }
+                        if AccountStore.shared.signedIn {
+                            tvIconButton("quote.bubble", "Recommend", "discover.detail.recommend") { recommendShown = true }
                         }
                         if airing != nil {
                             tvIconButton("calendar", "Air Calendar", "discover.detail.airCalendar") { airCalendarShown = true }
@@ -1604,9 +1676,9 @@ extension DiscoverDetailView {
         .frame(maxWidth: .infinity, minHeight: 950, alignment: .bottomLeading)
     }
 
-    /// One of the round buttons under Search Sources. Up to five share the column's 368 pt (Trailer, Overview,
-    /// Follow Show or Favorite, Air Calendar, Search Catalog), so they keep little padding: with the usual 18 pt each
-    /// one needs about 76 pt and five overflow the column, wider than Search Sources above them.
+    /// One of the round buttons under Search Sources. Up to six share the column's 368 pt (Trailer, Overview,
+    /// Follow Show or Favorite, Recommend, Air Calendar, Search Catalog), so they keep little padding: with the usual
+    /// 18 pt each one needs about 76 pt and five overflow the column, wider than Search Sources above them.
     private func tvIconButton(_ symbol: String, _ label: String, _ identifier: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: symbol).frame(maxWidth: .infinity) }
             .buttonStyle(DiscoverTVActionStyle(height: 75, font: 30, corner: 24, padding: 6))
@@ -1636,7 +1708,10 @@ extension DiscoverDetailView {
 
     private func tvFindSources() {
         episode = nil
-        if store.subscription == nil { store.section = .settings } else { store.searchVideos(searchName) }
+        if store.subscription == nil { store.section = .settings }
+        // With automatic search off, the first press starts the search on this page, where its results show (#6742).
+        else if !autoSearchesSources, sources == nil { startSources(manual: true) }
+        else { store.searchVideos(searchName) }
     }
 
     func tvEpisodeScreen(_ value: TMDBMatch.EpisodeInfo) -> some View {

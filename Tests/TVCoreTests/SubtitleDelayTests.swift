@@ -3,13 +3,29 @@ import Testing
 @testable import TVCore
 
 @Test func subtitleDelayKeepsItsRange() {
-    #expect(SubtitleDelay.clamped(-2) == 0)
+    // Earlier too (#6030).
+    #expect(SubtitleDelay.clamped(-2) == -2)
+    #expect(SubtitleDelay.clamped(-99) == -30)
     #expect(SubtitleDelay.clamped(4.5) == 4.5)
     #expect(SubtitleDelay.clamped(99) == 30)
     #expect(SubtitleDelay.clamped(.nan) == 0)
     #expect(SubtitleDelay.clamped(.infinity) == 0)
     #expect(SubtitleDelay.title(0) == L10n.text("In sync"))
     #expect(SubtitleDelay.title(2.5) == "+2.5 s")
+    #expect(SubtitleDelay.title(-0.4) == "-0.4 s")
+}
+
+@Test func tenthOfASecondStepsComeBackToInSync() {
+    var delay = 0.0
+    for _ in 0..<3 { delay = SubtitleDelay.clamped(delay + SubtitleDelay.step) }
+    #expect(delay == 0.3)
+    for _ in 0..<3 { delay = SubtitleDelay.clamped(delay - SubtitleDelay.step) }
+    #expect(delay == 0)
+    #expect(SubtitleDelay.title(delay) == L10n.text("In sync"))
+    var timing = SubtitleTiming()
+    for _ in 0..<3 { timing = SubtitleTiming(delay: timing.delay + SubtitleTiming.step) }
+    for _ in 0..<3 { timing = SubtitleTiming(delay: timing.delay - SubtitleTiming.step) }
+    #expect(timing.isIdentity)
 }
 
 @Test func aDelayedLineWaitsBeforeItShows() {

@@ -2,13 +2,24 @@ import SwiftUI
 import TVCore
 
 /// The Manga section's state: installed Venera sources, the shelf (favorites, reading history) and reader settings.
+///
+/// The sources, the shelf and the choices about them (the source Browse shows, each comic's reading direction) are the
+/// open profile's, like its videos (#7714, #7700): `open(_:defaults:)` swaps them when the profile changes. How pages
+/// show (reading direction for new comics, brightness, zoom, spreads...) stays the device's, as the player's settings do.
 @MainActor @Observable final class MangaStore {
     static let shared = MangaStore()
 
     private(set) var sources: [MangaInstalledSource] = MangaSources.shared.installed
     private(set) var repositories: [URL] = MangaSources.shared.repositories
-    /// Where the shelf below is saved: rows of the main profile's `UserDatabase`, copied once from its JSON files.
-    private let shelfStore = MangaShelfStore(database: UserDatabase.mainURL, legacyRoot: MangaLibrary.root)
+    /// Where the open profile keeps its comics; the main profile's until the store opens another (`open`).
+    @ObservationIgnored private(set) var storage = MangaProfileStorage.main
+    /// The open profile's defaults, for its choices: the main defaults for the main profile.
+    @ObservationIgnored private var profileDefaults = UserDefaults.standard
+    /// Where the shelf below is saved: rows of the open profile's `UserDatabase` (the main one's copied once from its
+    /// JSON files).
+    @ObservationIgnored private var shelfStore = MangaShelfStore(database: MangaProfileStorage.main.database, legacyRoot: MangaProfileStorage.main.root)
+    /// Bumps when another profile opens, so a check for new chapters begun in the last one doesn't save into this one.
+    @ObservationIgnored private var generation = 0
     private(set) var favorites: [MangaLibrary.Favorite] = []
     private(set) var history: [MangaLibrary.Progress] = []
     /// New chapters of the favorites (#1105).
@@ -18,9 +29,9 @@ import TVCore
     var notice: String?
     /// Until when a site makes requests wait (拷贝漫画's "too many requests").
     var throttledUntil: Date?
-    /// The source the Browse page shows.
+    /// The source the Browse page shows: the profile's, as its sources are.
     var selectedSource: String? {
-        didSet { UserDefaults.standard.set(selectedSource, forKey: "manga.source") }
+        didSet { profileDefaults.set(selectedSource, forKey: "manga.source") }
     }
     var readerMode: MangaReaderMode {
         didSet { UserDefaults.standard.set(readerMode.rawValue, forKey: "manga.readerMode") }
@@ -45,7 +56,38 @@ import TVCore
     var trimsMargins = UserDefaults.standard.object(forKey: "manga.trimMargins") as? Bool ?? true {
         didSet { UserDefaults.standard.set(trimsMargins, forKey: "manga.trimMargins") }
     }
-    /// Comics whose reading direction differs from the default, by comic.
+
+    /// Screen brightness for comic pages, 0.5 (dimmer) to 2.0 (brighter), 1.0 unchanged. Applied as a colour
+    /// multiplier on the page layer only, so the reader's controls stay at their normal brightness.
+    var pageBrightness = min(2, max(0.5, UserDefaults.standard.object(forKey: "manga.pageBrightness") as? Double ?? 1)) {
+        didSet { UserDefaults.standard.set(pageBrightness, forKey: "manga.pageBrightness") }
+    }
+    /// Warmth for comic pages, -1 (cooler/bluer) to 1 (warmer/amber), 0 unchanged.
+    var pageWarmth = min(1, max(-1, UserDefaults.standard.object(forKey: "manga.pageWarmth") as? Double ?? 0)) {
+        didSet { UserDefaults.standard.set(pageWarmth, forKey: "manga.pageWarmth") }
+    }
+
+    /// What a double tap zooms to: the viewer's choice once made, else the platform's own (`builtIn`).
+    func doubleTapZoom(builtIn: Double) -> Double {
+        UserDefaults.standard.object(forKey: "manga.pageZoomFactor") == nil ? builtIn : pageZoomFactor
+    }
+    /// Page Adjustments' Reset: the reader as it is by default.
+    func resetPageAdjustments() {
+        pageBrightness = 1; pageWarmth = 0; prefetchAhead = 0; pageZoomFactor = 2.5
+        for key in ["manga.pageBrightness", "manga.pageWarmth", "manga.prefetchAhead", "manga.pageZoomFactor"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+    /// Magnification a double-tap zooms a page to, clamped to the pinch limit of 4.
+    var pageZoomFactor = min(4, max(1.5, UserDefaults.standard.object(forKey: "manga.pageZoomFactor") as? Double ?? 2.5)) {
+        didSet { UserDefaults.standard.set(pageZoomFactor, forKey: "manga.pageZoomFactor") }
+    }
+    /// How many following pages to prefetch. 0 keeps the built-in default (4 paged, 6 scrolled); a larger value
+    /// loads further ahead for slow sources at the cost of more requests and memory.
+    var prefetchAhead = min(12, max(0, UserDefaults.standard.object(forKey: "manga.prefetchAhead") as? Int ?? 0)) {
+        didSet { UserDefaults.standard.set(prefetchAhead, forKey: "manga.prefetchAhead") }
+    }
+    /// Comics whose reading direction differs from the default, by comic: the profile's, since it names what it reads.
     private var modes: [String: String] = UserDefaults.standard.dictionary(forKey: "manga.readerModes") as? [String: String] ?? [:]
 
     private static var initialAutoAdvancePagesPerMinute: Double {
@@ -85,6 +127,52 @@ import TVCore
     }
 
     var currentSource: MangaInstalledSource? { sources.first { $0.key == selectedSource } ?? sources.first }
+
+    // MARK: Profiles (#7714, #7700)
+
+    /// Shows another profile's comics from now on: its sources and source lists, its shelf, and its choices about them.
+    /// Called as the profile opens, before iCloud sync listens again, so the main profile's sync only ever sees its own.
+    func open(_ next: MangaProfileStorage, defaults: UserDefaults) {
+        guard next != storage else { return }
+        storage = next
+        profileDefaults = defaults
+        generation += 1
+        checkingUpdates = false
+        notice = nil
+        shelfStore = MangaShelfStore(database: next.database, legacyRoot: next.root)
+        let shelf = shelfStore.load()
+        favorites = shelf.favorites; history = shelf.history; bookmarks = shelf.bookmarks; readChapters = shelf.read; updates = shelf.updates
+        modes = defaults.dictionary(forKey: "manga.readerModes") as? [String: String] ?? [:]
+        MangaSources.shared.open(root: next.root)
+        selectedSource = defaults.string(forKey: "manga.source")
+        reloadSources()
+        Diagnostics.shared.record(.info, "manga", "opened profile comics sources=\(sources.count) favorites=\(favorites.count) history=\(history.count)")
+    }
+
+    /// A profile's comics for a backup: this store's for the open profile, else what it saved.
+    func backup(of other: MangaProfileStorage) -> ProfileComics {
+        guard other == storage else { return MangaProfileLibrary(other).snapshot() }
+        return ProfileComics.snapshot(shelf: MangaShelfState(favorites: favorites, history: history), sources: MangaSources.shared)
+    }
+
+    /// The comic sources of a profile, for a backup to read or restore: the open profile's are `MangaSources.shared`.
+    func sources(of other: MangaProfileStorage) -> MangaSources {
+        other == storage ? .shared : MangaSources(root: other.root)
+    }
+
+    /// A backup's comics into a profile: its shelf with `.comics` picked, its sources with `.comicSources`. The open
+    /// profile's through this store, so they show at once (and the main profile's go up to iCloud).
+    func restore(_ comics: ProfileComics, into other: MangaProfileStorage, mode: BackupMode, parts: Set<BackupPart>,
+                 report: inout BackupReport) async {
+        if parts.contains(.comics) {
+            if other == storage { restoreShelf(favorites: comics.favorites, history: comics.history, mode: mode) }
+            else { MangaProfileLibrary(other).restoreShelf(comics, mode: mode) }
+        }
+        if parts.contains(.comicSources) {
+            await BackupSources.restoreComics(comics, into: sources(of: other), mode: mode, report: &report)
+            if other == storage { reloadSources() }
+        }
+    }
 
     func reloadSources() {
         let installed = MangaSources.shared.installed, listed = MangaSources.shared.repositories
@@ -174,21 +262,21 @@ import TVCore
 
     /// The favorites and Continue Reading a backup restored. Unlike synced ones they go up to iCloud as changes made here.
     func restoreShelf(favorites backupFavorites: [MangaLibrary.Favorite], history backupHistory: [MangaLibrary.Progress], mode: BackupMode) {
-        let nextFavorites = BackupShelves.comics(favorites, backupFavorites, mode: mode)
-        let nextHistory = BackupShelves.comics(history, backupHistory, mode: mode)
-        if nextFavorites != favorites {
-            favorites = nextFavorites
+        var shelf = MangaShelfState(favorites: favorites, history: history, bookmarks: bookmarks, read: readChapters, updates: updates)
+        let changed = shelf.restore(favorites: backupFavorites, history: backupHistory, mode: mode)
+        if changed.favorites {
+            favorites = shelf.favorites
             shelfStore.save(favorites: favorites)
-            updates.keep(Set(favorites.map(\.id)))
+            updates = shelf.updates
             shelfStore.save(updates: updates)
             NotificationCenter.default.post(name: Self.favoritesChanged, object: nil)
         }
-        if nextHistory != history {
-            history = nextHistory
+        if changed.history {
+            history = shelf.history
             shelfStore.save(history: history)
             NotificationCenter.default.post(name: Self.historyChanged, object: nil)
         }
-        if readChapters.keep(only: Set(history.map(\.id) + favorites.map(\.id))) { shelfStore.save(read: readChapters) }
+        if shelf.read != readChapters { readChapters = shelf.read; shelfStore.save(read: readChapters) }
     }
 
     /// Chapters finished, by comic: read to the end, or marked by hand.
@@ -248,7 +336,7 @@ import TVCore
         // The last mode chosen is the default a new comic opens in (#4565), not only this comic's.
         readerMode = mode
         modes[comic.identity] = mode.rawValue
-        UserDefaults.standard.set(modes, forKey: "manga.readerModes")
+        profileDefaults.set(modes, forKey: "manga.readerModes")
     }
 
     // MARK: New chapters (#1105)
@@ -276,11 +364,15 @@ import TVCore
         if let throttledUntil, throttledUntil > Date() { return }
         checkingUpdates = true
         let installed = Set(sources.map(\.key)), comics = favorites.prefix(40).map(\.comic).filter { installed.contains($0.sourceKey) }
+        let started = generation
         Task(priority: .utility) {
             for comic in comics {
                 guard let details = try? await MangaRuntime.shared.details(comic.sourceKey, id: comic.id, fresh: true) else { continue }
+                // Another profile opened meanwhile: what was found is the last one's, which its next check finds again.
+                guard generation == started else { return }
                 updates.found(details.chapters.count, for: comic.identity)
             }
+            guard generation == started else { return }
             updates.checked = Date()
             updates.keep(Set(favorites.map(\.id)))
             shelfStore.save(updates: updates)
@@ -298,7 +390,7 @@ import TVCore
         await MangaSources.shared.remove(key)
         reloadSources()
     }
-    func addRepository(_ url: URL) { MangaSources.shared.addRepository(url); reloadSources() }
+    func addRepository(_ url: URL, name: String? = nil) { MangaSources.shared.addRepository(url, name: name); reloadSources() }
     func removeRepository(_ url: URL) { MangaSources.shared.removeRepository(url); reloadSources() }
     func move(_ offsets: IndexSet, _ destination: Int) { MangaSources.shared.move(fromOffsets: offsets, toOffset: destination); reloadSources() }
 }
@@ -512,14 +604,25 @@ extension MangaShelfRow where Content == MangaComicLink {
 struct MangaShelfPage: View {
     let title: String
     let comics: [MangaComic]
+    /// Saved comics pile up: a search finds one by its title or author, as typed or by pinyin (#7271).
+    @State private var query = ""
+    private var shown: [MangaComic] {
+        let typed = SourceNameMatch.Query(query)
+        guard !typed.isEmpty else { return comics }
+        SourceNameMatch.warm(comics.flatMap { [$0.title, $0.subtitle] })
+        return comics.filter { SourceNameMatch.matches(typed, $0.title) || SourceNameMatch.matches(typed, $0.subtitle) }
+    }
     var body: some View {
+        let shown = shown
         ScrollView {
+            if shown.isEmpty && !query.isEmpty { EmptyResults.search(query) }
             LazyVGrid(columns: MangaLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
-                ForEach(comics) { MangaComicLink(comic: $0) }
+                ForEach(shown) { MangaComicLink(comic: $0) }
             }
             .padding(Layout.gutter)
             .frame(maxWidth: Layout.maxWidth).frame(maxWidth: .infinity)
         }
+        .catalogSearchable(text: $query, prompt: L10n.text("Comic title or author"))
         .background { Backdrop() }
         .screenTitle(title)
     }

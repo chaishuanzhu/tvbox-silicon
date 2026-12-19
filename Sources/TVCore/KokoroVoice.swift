@@ -137,10 +137,10 @@ extension Kokoro {
             let elapsed = (ContinuousClock.now - start) / .seconds(1)
             let seconds = Double(samples.count) / Double(Kokoro.sampleRate)
             spoken += seconds; spent += elapsed
-            print(String(format: "%5.2f s audio in %5.2f s (RTF %.2f)  %@", seconds, elapsed, seconds > 0 ? elapsed / seconds : 0, sentence.text))
+            print(String(format: "%5.2f s audio in %5.2f s (RTF %.2f)  %@", seconds, elapsed, seconds > 0 ? elapsed / seconds : 0.0, sentence.text))
             all += samples
         }
-        print(String(format: "total %.1f s audio in %.1f s, RTF %.3f", spoken, spent, spoken > 0 ? spent / spoken : 0))
+        print(String(format: "total %.1f s audio in %.1f s, RTF %.3f", spoken, spent, spoken > 0 ? spent / spoken : 0.0))
         var data = Data()
         func append<T>(_ value: T) { withUnsafeBytes(of: value) { data.append(contentsOf: $0) } }
         let pcm = all.map { Int16(max(-1, min(1, $0)) * 32767) }
@@ -377,7 +377,7 @@ public enum KokoroError: LocalizedError, Sendable {
     }
 
     /// Joins the parts of a file in order, then removes them.
-    private nonisolated static func join(_ parts: [URL], into destination: URL) throws {
+    nonisolated static func join(_ parts: [URL], into destination: URL) throws {
         let manager = FileManager.default
         let joined = destination.appendingPathExtension("joining")
         try? manager.removeItem(at: joined)
@@ -409,8 +409,9 @@ public enum KokoroError: LocalizedError, Sendable {
     }
 }
 
-/// One file downloaded to a temporary file, with its progress: the model's network file is over 100 MB.
-private final class FileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+/// One file downloaded to a temporary file, with its progress: the model's network file is over 100 MB (Kokoro, and the
+/// speech model of Generate Subtitles).
+final class FileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let progress: @Sendable (Int64) -> Void
     private var continuation: CheckedContinuation<URL, Error>?
     private var moved: URL?

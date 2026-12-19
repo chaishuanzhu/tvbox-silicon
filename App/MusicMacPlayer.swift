@@ -46,7 +46,10 @@ struct MusicMacBar: View {
         .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
         .frame(maxWidth: 720)
         .padding(.horizontal, Layout.gutter).padding(.bottom, 12)
-        .sheet(isPresented: $showsChannels) { MusicChannelsView() }
+        .sheet(isPresented: $showsChannels) { MusicAudioSourceView() }
+        #if DEBUG
+        .task { await MusicAudioSourceQA.open($showsChannels) }
+        #endif
         .sheet(isPresented: $showsLyricsPicker) { MusicLyricsPicker() }
         .sheet(isPresented: $showsSongInfo) { MusicSongInfoView() }
         .sheet(isPresented: $showsSkip) { EpisodeSkipSettingsView(session: store.music, book: true) }
@@ -331,7 +334,7 @@ struct MusicMacMenu: View {
         let music = store.music
         Menu {
             if let track = music.track {
-                Button { showsSongInfo = true } label: { Label(L10n.text("Song Info"), systemImage: "info.circle") }
+                Button { showsSongInfo = true } label: { Label(L10n.text("Song Info"), menuIcon: "info.circle") }
                 FavoriteMenuButton(item: .music(track), name: track.title)
                 MusicPlaylistMenu(tracks: [track])
                 MusicArtistMenu(track: track)
@@ -340,9 +343,9 @@ struct MusicMacMenu: View {
                 Divider()
             }
             if music.sourceStream != nil {
-                Button { music.openInVideoPlayer() } label: { Label(L10n.text("Open in Video Player"), systemImage: "play.rectangle") }
+                Button { music.openInVideoPlayer() } label: { Label(L10n.text("Open in Video Player"), menuIcon: "play.rectangle") }
             } else {
-                Button { showsChannels = true } label: { Label(L10n.text("Channels"), systemImage: "antenna.radiowaves.left.and.right") }
+                Button { showsChannels = true } label: { Label(L10n.text("Audio Source"), menuIcon: "antenna.radiowaves.left.and.right") }
             }
             // The quality playing, and another for this song or as the default (#4882); the equalizer and the rest (#1861).
             if music.offersQuality { MusicQualityMenu() }
@@ -367,22 +370,22 @@ struct MusicMacMenu: View {
                 Menu {
                     MusicLyricsScriptPicker().pickerStyle(.inline)
                 } label: {
-                    Label(L10n.text("Chinese Script"), systemImage: "character")
+                    Label(L10n.text("Chinese Script"), menuIcon: "character")
                 }
             }
             // The lyrics window over other apps (#5169), and the lyrics' look (#4604); both also in Music Settings.
             MusicFloatingLyricsMenuItems()
-            Button { showsLyricsLook = true } label: { Label(L10n.text("Lyrics Settings…"), systemImage: "paintpalette") }
+            Button { showsLyricsLook = true } label: { Label(L10n.text("Lyrics Settings…"), menuIcon: "paintpalette") }
             Divider()
             // Switches Now Playing's look in place; also in Music Settings.
             Picker(selection: $skin) {
                 MusicPlayerStyleChoices()
             } label: {
-                Label(L10n.text("Player Style"), systemImage: "paintpalette")
+                Label(L10n.text("Player Style"), menuIcon: "paintpalette")
             }
             .pickerStyle(.menu)
             SleepTimerMenu(item: music.sleepItem)
-            Button(role: .destructive) { music.stop() } label: { Label(L10n.text("Stop"), systemImage: "xmark") }
+            Button(role: .destructive) { music.stop() } label: { Label(L10n.text("Stop"), menuIcon: "xmark") }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 30, height: 30).contentShape(Circle())
@@ -473,7 +476,7 @@ struct MusicMacNowPlaying: View {
             withAnimation(.easeInOut(duration: 0.6)) { tint = color }
         }
         .onChange(of: music.track == nil) { _, gone in if gone { music.presentsPlayer = false } }
-        .sheet(isPresented: $showsChannels) { MusicChannelsView() }
+        .sheet(isPresented: $showsChannels) { MusicAudioSourceView() }
         .sheet(isPresented: $showsLyricsPicker) { MusicLyricsPicker() }
         .sheet(isPresented: $showsSongInfo) { MusicSongInfoView() }
         .sheet(isPresented: $showsSkip) { EpisodeSkipSettingsView(session: store.music, book: true) }
@@ -499,7 +502,8 @@ struct MusicMacNowPlaying: View {
             let art = max(180, min(proxy.size.width * 0.28, proxy.size.height - 340, 400))
             HStack(spacing: max(48, proxy.size.width * 0.07)) {
                 VStack(alignment: .leading, spacing: 0) {
-                    MusicLargeArtwork(url: music.track?.artwork, lookup: .song(music.track), size: art)
+                    // The cover opens the album too, as the title does.
+                    MusicTrackLink(.album, track: music.track) { MusicLargeArtwork(url: music.track?.artwork, lookup: .song(music.track), size: art) }
                         .shadow(color: .black.opacity(0.4), radius: 26, y: 14)
                         // As in Music, the cover steps back while paused.
                         .scaleEffect(music.isPlaying || music.busy ? 1 : 0.9)
@@ -535,7 +539,7 @@ struct MusicMacNowPlaying: View {
                 // Blurred small and drawn once, then scaled up: a full-window blur redrawn every
                 // frame made opening the player and scrolling the lyrics stutter.
                 GeometryReader { proxy in
-                    PosterImage(url: artwork, symbol: "music.note")
+                    PosterImage(url: artwork, symbol: nil)
                         .frame(width: 48, height: 48)
                         .blur(radius: 7, opaque: true)
                         .saturation(1.25)
@@ -557,8 +561,11 @@ struct MusicMacNowPlaying: View {
     private func header(_ music: MusicPlaybackSession) -> some View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(music.track?.title ?? "").font(.system(size: 15, weight: .bold)).lineLimit(1)
-                Text(Self.byline(music.track)).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+                MusicTrackLink(.album, track: music.track) {
+                    Text(music.track?.title ?? "").font(.system(size: 15, weight: .bold)).lineLimit(1)
+                }
+                MusicBylineLinks(track: music.track)
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             MusicLikeCurrentButton(size: 13, frame: 30, off: .white) { Circle().fill(.white.opacity(0.14)) }
