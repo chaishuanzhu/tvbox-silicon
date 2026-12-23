@@ -26,6 +26,11 @@ public final class PluginSession {
         return bridge == null ? null : bridge.recoverProxy(address);
     }
 
+    public void recoverListeners() throws Exception {
+        if (bridge != null) bridge.recoverListeners();
+        CloudDriveBridge.recoverStandardPort();
+    }
+
     public String directMedia(String address) throws Exception {
         return bridge == null ? null : bridge.directMedia(address);
     }
