@@ -321,6 +321,24 @@ import Testing
     #expect(frames.allSatisfy { $0.wholeMatch(of: /[^?+\s][^+\s]*\+0x[0-9a-f]+/) != nil })
 }
 
+/// Apple TV has no MetricKit: what `CrashSignal` wrote as the app went down becomes the same kind of report.
+@Test func signalsKeptOnAppleTVReportWhereTheyHappened() {
+    let kept = "app=1.7.7 (103)\nsignal 0xb\naddress 0x10\nthread main\nUIKitCore+0x30\nYingxia+0x40\n?+0x1045b6f40\n"
+    let message = CrashReports.signalled(kept, executable: "Yingxia")
+    #expect(message == """
+        crash SIGSEGV in Yingxia+0x40
+        address 0x10 thread main
+        app=1.7.7 (103)
+        UIKitCore+0x30
+        Yingxia+0x40
+        ?+0x1045b6f40
+        """)
+    // Cut off after the thread: still a report. Before the signal, or empty: none.
+    #expect(CrashReports.signalled("app=1.7.7 (103)\nsignal 0x6\naddress 0x0\nthread other\n", executable: "Yingxia")?.hasPrefix("crash SIGABRT in -") == true)
+    #expect(CrashReports.signalled("app=1.7.7 (103)\nsig", executable: "Yingxia") == nil)
+    #expect(CrashReports.signalled("", executable: "Yingxia") == nil)
+}
+
 /// The server's `normalize` (Services/error-reports/src/index.ts) gives these same lines: it groups
 /// reports from every install by them.
 @Test func errorReportsGroupLikeTheServer() {
@@ -336,6 +354,20 @@ import Testing
         "request=32D4352F source=a failed duration=0.05 seconds error=x": "request=# source=a failed duration=# seconds error=x",
     ]
     for (message, line) in expected { #expect(ErrorReports.groupKey("c", message) == "c\n" + line) }
+}
+
+/// Watchdog kills carry only SwiftUI's frames, so the report of a launch that ended on screen names the screen it was on, on
+/// the line that groups it: each page's hangs are a group of their own (89fbca661070, 2592843cd275, c4e766ef8d1d).
+@Test func quitReportsNameTheScreenTheLaunchWasOn() throws {
+    var context = QuitContext(launch: "a", started: 0, saved: 600, footprint: 300, available: 2_000)
+    context.screen = "Sources > SitesView"
+    let report = try #require(QuitContext.report(context, bootTime: 0))
+    #expect(report.hasPrefix("Quit unexpectedly while on screen (not low on memory, browsing) on Sources > SitesView\n"))
+    #expect(ErrorReports.groupKey("app", report) == "app\nQuit unexpectedly while on screen (not low on memory, browsing) on Sources > SitesView")
+    // Saved by a build that didn't keep it: the group it always had.
+    let older = try JSONDecoder().decode(QuitContext.self, from: Data(#"{"launch":"a","started":0,"saved":600}"#.utf8))
+    #expect(older.screen == nil)
+    #expect(QuitContext.report(older, bootTime: 0)?.hasPrefix("Quit unexpectedly while on screen (not low on memory, browsing)\n") == true)
 }
 
 @Test func quitReportsSayWhyALaunchEndedOnScreen() throws {
@@ -477,6 +509,10 @@ private final class ReportsByBuildProtocol: URLProtocol, @unchecked Sendable {
     defaults.set("https://reports-by-build.test/v1/reports", forKey: "qaErrorReports")
     new.collect([entry("write error=513"), entry("other")])
     await new.sendIfDue()
+    // Collecting starts an upload of its own, and `sendIfDue` returns at once while that one runs: wait for both builds'.
+    for _ in 0..<500 where ReportsByBuildProtocol.lock.withLock({ ReportsByBuildProtocol.bodies.count }) < 2 {
+        try await Task.sleep(for: .milliseconds(10))
+    }
 
     struct Upload: Decodable {
         struct Item: Decodable { let message: String; let count: Int }

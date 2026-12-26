@@ -1,5 +1,8 @@
 import SwiftUI
 import TVCore
+#if os(macOS)
+import AppKit
+#endif
 #if !os(tvOS)
 import CryptoKit
 import WebKit
@@ -8,9 +11,24 @@ import WebKit
 /// Sources › Book Sources: the subscribed Legado lists, and how many of their sources are on.
 struct NovelSourcesView: View {
     @State private var store = NovelStore.shared
+    @State private var check = NovelSourceCheck.shared
     @State private var refreshing = false
+    @State private var refreshNotice: String?
     @State private var adding: Set<URL> = []
     @State private var offerErrors: [URL: String] = [:]
+    @State private var filter = ""
+    private let failures = RefreshFailures.shared
+
+    /// The source lists the filter shows (#2740), as one list's own page filters its sources.
+    private var shownLists: [NovelSourceList] {
+        guard !filter.isEmpty else { return store.lists }
+        return store.lists.filter { NovelSources.title(of: $0).localizedCaseInsensitiveContains(filter) || $0.address.absoluteString.localizedCaseInsensitiveContains(filter) }
+    }
+
+    private var shownOffers: [NovelSourceOffer] {
+        guard !filter.isEmpty else { return store.offers }
+        return store.offers.filter { $0.name.localizedCaseInsensitiveContains(filter) || $0.address.absoluteString.localizedCaseInsensitiveContains(filter) }
+    }
 
     private let about = L10n.text("Book sources are Legado (阅读) sources. Add a list as a subscription in Settings › Subscriptions. Each source reads a website; the website's content is its own.")
 
@@ -19,12 +37,20 @@ struct NovelSourcesView: View {
         SettingsPage(title: L10n.text("Book Sources"), symbol: "text.book.closed", subtitle: about) {
             SettingsGroup(title: L10n.text("Source Lists"), footer: store.lists.isEmpty ? L10n.text("No book source lists yet.") : nil) {
                 ForEach(store.lists) { list in
-                    TVSettingsLink(title: NovelSources.title(of: list), value: count(list)) { NovelListView(url: list.address) }
+                    let failure = listFailure(list)
+                    TVSettingsLink(title: NovelSources.title(of: list), value: failure?.reason ?? count(list), warning: failure != nil) {
+                        NovelListView(url: list.address)
+                    }
                 }
             }
             if !store.lists.isEmpty {
-                SettingsGroup {
+                SettingsGroup(footer: refreshNotice) {
                     TVSettingsAction(title: L10n.text("Refresh All"), busy: refreshing) { refresh() }.disabled(refreshing)
+                }
+            }
+            if !store.sources.isEmpty {
+                SettingsGroup {
+                    TVSettingsLink(title: L10n.text("Check Book Sources"), value: check.summary(store.sources)) { NovelSourceCheckView() }
                 }
             }
             if !store.offers.isEmpty {
@@ -48,11 +74,14 @@ struct NovelSourcesView: View {
         List {
             Section {
                 if store.lists.isEmpty { Text(L10n.text("No book source lists yet.")).foregroundStyle(.secondary) }
-                ForEach(store.lists) { list in
+                else if shownLists.isEmpty { Text(L10n.text("No results")).foregroundStyle(.secondary) }
+                ForEach(shownLists) { list in
                     RouteLink { NovelListView(url: list.address) } label: {
                         HStack {
+                            let failure = listFailure(list)
                             FormLabel(symbol: "text.book.closed.fill", tint: .green, title: NovelSources.title(of: list),
-                                      subtitle: L10n.text("Updated %@", list.updated.formatted(date: .abbreviated, time: .shortened)))
+                                      subtitle: failure?.reason ?? L10n.text("Updated %@", list.updated.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale))),
+                                      warning: failure != nil)
                                 .lineLimit(1)
                             Spacer()
                             Text(count(list)).foregroundStyle(.secondary).monospacedDigit()
@@ -65,7 +94,7 @@ struct NovelSourcesView: View {
                     }
                 }
                 .onDelete { offsets in
-                    let urls = offsets.map { store.lists[$0].address }
+                    let urls = offsets.map { shownLists[$0].address }
                     for url in urls { store.removeList(url) }
                 }
             } header: {
@@ -78,10 +107,21 @@ struct NovelSourcesView: View {
                             .font(.footnote.weight(.semibold)).textCase(nil).tint(.secondary)
                     }
                 }
-            } footer: { Text(about) }
-            if !store.offers.isEmpty {
+            } footer: {
+                if let refreshNotice { Text(refreshNotice) }
+                Text(about)
+            }
+            if !store.sources.isEmpty, filter.isEmpty {
                 Section {
-                    ForEach(store.offers) { offer in offerRow(offer) }
+                    RouteLink { NovelSourceCheckView() } label: {
+                        FormLabel(symbol: "checklist", tint: .purple, title: L10n.text("Check Book Sources"), subtitle: check.summary(store.sources))
+                    }
+                    .accessibilityIdentifier("novelSources.check")
+                }
+            }
+            if !shownOffers.isEmpty {
+                Section {
+                    ForEach(shownOffers) { offer in offerRow(offer) }
                 } header: {
                     HStack {
                         Text(L10n.text("Lists You Can Add"))
@@ -92,6 +132,7 @@ struct NovelSourcesView: View {
                 } footer: { Text(offersFooter) }
             }
         }
+        .pageSearchable(text: $filter, prompt: L10n.text("Filter book sources"))
         .screenTitle(L10n.text("Book Sources"))
         .onAppear { store.reloadSources() }
         #endif
@@ -141,9 +182,16 @@ struct NovelSourcesView: View {
         return L10n.text("%lld of %lld on", sources.filter { keys.contains($0.key) }.count, sources.count)
     }
 
+    private func listFailure(_ list: NovelSourceList) -> SourceRefresh.Failure? { failures.failure(.bookSourceList, list.address.absoluteString) }
+
     private func refresh() {
         refreshing = true
-        Task { await store.refreshLists(); refreshing = false }
+        Task {
+            let failed = await store.refreshLists()
+            failures.replace([.bookSourceList], with: failed)
+            refreshNotice = SourceRefresh.notice(failed)
+            refreshing = false
+        }
     }
 }
 
@@ -184,11 +232,13 @@ struct NovelListView: View {
 
     var body: some View {
         #if os(tvOS)
-        TVSettingsSubpage(symbol: "text.book.closed", title: store.title(of: url), subtitle: L10n.text("%lld sources", sources.count)) {
+        TVSettingsListPage(symbol: "text.book.closed", title: store.title(of: url), subtitle: L10n.text("%lld sources", sources.count)) {
             // Like a subscription's: a name of the viewer's own instead of the address's (#1099).
             SettingsGroup {
                 TVSettingsField(title: L10n.text("Name"), text: Binding(get: { name }, set: { name = $0; store.renameList(url, to: $0) }), prose: true,
                                 emptyValue: NovelSources.title(of: url))
+                // A list can hold thousands; its switches came after 158 Downs (QA, 12-22).
+                TVSettingsField(title: L10n.text("Search Sources"), text: $filter, prose: true, emptyValue: L10n.text("All"))
             }
             SettingsGroup(footer: message) {
                 TVSettingsAction(title: L10n.text("Turn All On")) { store.setEnabled(true, sources.map(\.key)) }
@@ -201,16 +251,22 @@ struct NovelListView: View {
             }
             if !signing.isEmpty {
                 SettingsGroup(title: L10n.text("Sign In"), footer: L10n.text("These sources can sign in to an account on their website.")) {
-                    ForEach(signing) { source in TVSettingsLink(title: source.name) { NovelSignInView(source: source) } }
+                    TVSettingsColumns {
+                        ForEach(signing) { source in TVSettingsLink(title: source.name) { NovelSignInView(source: source) } }
+                    }
                 }
             }
             SettingsGroup {
-                ForEach(sources) { source in
-                    let on = store.enabledKeys.contains(source.key)
-                    Button { store.setEnabled(!on, [source.key]) } label: {
-                        TVSettingsRowLabel(title: source.name, detail: detail(source), value: on ? L10n.text("On") : L10n.text("Off"))
+                // Lazy: a list can hold thousands of sources (2,126 in one, owner 12-22), and drawing every row at once
+                // froze the page as it opened.
+                TVSettingsColumns {
+                    ForEach(sources) { source in
+                        let on = store.enabledKeys.contains(source.key)
+                        Button { store.setEnabled(!on, [source.key]) } label: {
+                            TVSettingsRowLabel(title: source.name, detail: detail(source), value: on ? L10n.text("On") : L10n.text("Off"))
+                        }
+                        .glassRow()
                     }
-                    .glassRow()
                 }
             }
             SettingsGroup {
@@ -304,6 +360,11 @@ struct NovelSignInView: View {
     @State private var working = false
     /// What the source said (its toasts), or what went wrong.
     @State private var message: String?
+    /// A verification-code picture the source's script is waiting on (#5384), and what was typed for it.
+    @State private var captcha: String?
+    @State private var captchaCode = ""
+    /// Whether the waiting script was a sign-in rather than a button of the form.
+    @State private var captchaSubmitted = false
     #if !os(tvOS)
     @State private var website: NovelSignInPage?
     @Environment(\.openURL) private var openURL
@@ -314,6 +375,18 @@ struct NovelSignInView: View {
     var body: some View {
         #if os(tvOS)
         TVSettingsSubpage(symbol: "person.crop.circle", title: source.name, subtitle: URL(string: source.key)?.host() ?? source.key) {
+            // Always one row to focus: a page of only text gave Back nothing to leave from, so it quit the app (owner, 12-22).
+            SettingsGroup {
+                TVSettingsToggle(title: L10n.text("Use This Source"), isOn: Binding(get: { store.enabledKeys.contains(source.key) },
+                                                                                    set: { store.setEnabled($0, [source.key]) }))
+            }
+            if let captcha {
+                SettingsGroup(title: L10n.text("Verification Code"), footer: captchaNote) {
+                    captchaPicture(captcha)
+                    TVSettingsField(title: L10n.text("Verification Code"), text: $captchaCode, secret: false)
+                    TVSettingsAction(title: L10n.text("Continue"), busy: working) { sendCaptcha() }.disabled(captchaEmpty || working)
+                }
+            }
             if let form { tvForm(form) }
             else if let loadError { SettingsGroup(footer: loadError) { TVSettingsAction(title: L10n.text("Retry")) { Task { await load() } } } }
             else { ProgressView() }
@@ -321,6 +394,19 @@ struct NovelSignInView: View {
         .task { await load() }
         #else
         List {
+            if let captcha {
+                Section {
+                    captchaPicture(captcha)
+                    TextField(L10n.text("Verification Code"), text: $captchaCode)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                        .onSubmit { if !captchaEmpty, !working { sendCaptcha() } }
+                    SettingsActionRow(symbol: "checkmark", title: L10n.text("Continue"), busy: working) { sendCaptcha() }
+                        .disabled(captchaEmpty || working)
+                } header: { Text(L10n.text("Verification Code")) } footer: { Text(captchaNote) }
+            }
             if let form { formSections(form) }
             else if let loadError {
                 Section {
@@ -333,6 +419,7 @@ struct NovelSignInView: View {
         .sheet(item: $website) { page in
             NovelWebSignIn(source: source, page: page.url) { outcome in
                 if let changed = outcome.values { values.merge(changed) { $1 } }
+                if let picture = outcome.captcha { ask(picture, submitted: true); sourceChanged(); return }
                 message = outcome.said.isEmpty ? L10n.text("Signed in.") : outcome.said.joined(separator: "\n")
                 // The source's script went on to another page.
                 if let address = outcome.browser, let next = URL(string: address) { website = NovelSignInPage(url: next) }
@@ -475,6 +562,39 @@ struct NovelSignInView: View {
         if let shown = try? await NovelRuntime.shared.signInForm(source) { form = shown }
     }
 
+    // The picture the source's script asks about, on the page itself: Apple TV can't show a sheet over a pushed page.
+    private var captchaNote: String { L10n.text("Type the code in the picture to finish signing in to this source.") }
+    private var captchaEmpty: Bool { captchaCode.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    @ViewBuilder private func captchaPicture(_ picture: String) -> some View {
+        if let image = Self.captchaImage(picture) {
+            image.resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 120)
+                .accessibilityLabel(L10n.text("Verification Code"))
+        } else {
+            Text(L10n.text("Unable to Load")).foregroundStyle(.secondary)
+        }
+    }
+
+    private func ask(_ picture: String, submitted: Bool) {
+        captchaCode = ""; captchaSubmitted = submitted; captcha = picture
+    }
+
+    /// The code goes back to the script, which carries on from where it asked.
+    private func sendCaptcha() {
+        let code = captchaCode.trimmingCharacters(in: .whitespaces)
+        run(submitted: captchaSubmitted) { try await NovelRuntime.shared.verificationCode(source, code: code) }
+    }
+
+    private static func captchaImage(_ dataAddress: String) -> Image? {
+        guard let comma = dataAddress.firstIndex(of: ","),
+              let data = Data(base64Encoded: String(dataAddress[dataAddress.index(after: comma)...])) else { return nil }
+        #if os(macOS)
+        return NSImage(data: data).map { Image(nsImage: $0) }
+        #else
+        return UIImage(data: data).map { Image(uiImage: $0) }
+        #endif
+    }
+
     private func signIn() {
         let typed = values
         run(submitted: true) { try await NovelRuntime.shared.signIn(source, values: typed) }
@@ -486,7 +606,7 @@ struct NovelSignInView: View {
     }
 
     private func signOut() {
-        working = true; message = nil
+        working = true; message = nil; captcha = nil
         Task {
             defer { working = false }
             do {
@@ -501,13 +621,18 @@ struct NovelSignInView: View {
     }
 
     private func run(submitted: Bool = false, _ work: @escaping () async throws -> NovelSignInOutcome) {
-        working = true; message = nil
+        working = true; message = nil; captcha = nil
         Task {
             defer { working = false }
             do {
                 let outcome = try await work()
                 if let changed = outcome.values { values.merge(changed) { $1 } }
                 if submitted { sourceChanged(); await refresh() }
+                if let picture = outcome.captcha {
+                    ask(picture, submitted: submitted)
+                    if !outcome.said.isEmpty { message = outcome.said.joined(separator: "\n") }
+                    return
+                }
                 if let address = outcome.browser, let url = URL(string: address) {
                     #if os(tvOS)
                     message = L10n.text("This source signs in on its website, which Apple TV can't open.")
@@ -608,9 +733,8 @@ private struct NovelWebSignIn: View {
     }
 
     private func appliesToLoginHost(_ cookie: HTTPCookie) -> Bool {
-        guard let host = page.host()?.lowercased() else { return false }
-        let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return host == domain || host.hasSuffix("." + domain)
+        guard let host = page.host() else { return false }
+        return NovelSignInCookies.applies(cookieDomain: cookie.domain, pageHost: host)
     }
 
     private func keep() async {

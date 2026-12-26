@@ -60,15 +60,28 @@ enum ComicDownloadSupport {
     }
 }
 
-/// The chapter list's cache button: Select Chapters, Cache All and Cache Unread; Done while choosing chapters.
+/// The chapter list's cache button: Select Chapters, Cache All, Cache Unread and Cache Next Unread; Done while
+/// choosing chapters.
 struct MangaChapterCacheButton: View {
     let comic: MangaComic
     let chapters: [MangaChapter]
     @Binding var selection: Set<String>?
+    /// In the title page's glass group, which draws the glass.
+    var grouped = false
     @Environment(\.openRoute) private var openRoute
 
     var body: some View {
-        if selection != nil {
+        if grouped {
+            if ComicDownloadSupport.allows(comic) {
+                Menu { items } label: {
+                    Image(systemName: "arrow.down.circle").font(.system(size: 18, weight: .medium)).frame(width: 46, height: 50).contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help(L10n.text("Cache"))
+                .accessibilityLabel(L10n.text("Cache"))
+                .accessibilityIdentifier("manga.cache")
+            }
+        } else if selection != nil {
             Button { withAnimation(.smooth) { selection = nil } } label: {
                 Text(L10n.text("Done")).font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 14).frame(height: 34)
@@ -104,6 +117,18 @@ struct MangaChapterCacheButton: View {
             let unread = chapters.filter { !store.isChapterRead($0, of: comic) }
             Button(L10n.text("Cache Unread"), menuIcon: "arrow.down.circle.dotted") { library.download(unread, of: comic, in: chapters) }
                 .disabled(unread.isEmpty)
+            // The next few unread chapters only, for reading on without caching the whole run: chapters already
+            // cached don't count toward the number, so 5 queues five new chapters (fewer at the run's end). The
+            // chapter being read is unread until finished, so it is the first of them.
+            let next = unread.filter { library.item(comic, chapter: $0.id)?.status != .completed }
+            Menu(L10n.text("Cache Next Unread"), menuIcon: "arrow.down.circle.dotted") {
+                ForEach([1, 5, 10], id: \.self) { count in
+                    Button(count == 1 ? L10n.text("1 Chapter") : L10n.text("%lld Chapters", count)) {
+                        library.download(Array(next.prefix(count)), of: comic, in: chapters)
+                    }
+                }
+            }
+            .disabled(next.isEmpty)
         }
         if library.comic(id: comic.identity) != nil {
             Divider()
@@ -144,11 +169,11 @@ struct MangaChapterSelectionBar: View {
                 ComicDownloadLibrary.shared.download(chapters.filter { fresh.contains($0.id) }, of: comic, in: chapters)
                 withAnimation(.smooth) { selection = nil }
             } label: {
-                // The comic page's Read button: black on white, on the page's dark ground.
                 Label(L10n.text("Cache"), systemImage: "arrow.down.circle").font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.black)
+                    .lineLimit(1).fixedSize()
+                    .foregroundStyle(.background)
                     .padding(.horizontal, 16).frame(height: 38)
-                    .background(Capsule().fill(.white))
+                    .background(Capsule().fill(.primary))
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -158,8 +183,8 @@ struct MangaChapterSelectionBar: View {
         .padding(.leading, 10).padding(.trailing, 8).padding(.vertical, 8)
         // Solid enough that the chapters scrolling under it don't show through its words.
         .background(.thickMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.12)))
-        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1)))
+        .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
         .frame(maxWidth: 560)
         .padding(.horizontal, 16).padding(.bottom, 10)
         .frame(maxWidth: .infinity)
@@ -330,7 +355,7 @@ private struct ComicPendingRow: View {
 
     private var status: String {
         switch item.status {
-        case .queued: L10n.text("Waiting")
+        case .queued: ComicDownloadLibrary.shared.waitingForWifi ? L10n.text("Waiting for Wi-Fi") : L10n.text("Waiting")
         case .paused: L10n.text("Paused")
         case .downloading: item.pages.isEmpty ? L10n.text("Getting the page list…") : L10n.text("%lld of %lld pages", item.saved, item.pages.count)
         case .finishing: L10n.text("Finishing…")

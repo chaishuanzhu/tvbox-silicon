@@ -108,6 +108,14 @@ struct MusicSpiderSourcesSection: View {
         }
         if !rows.suggested.isEmpty {
             SettingsGroup(title: L10n.text("Suggested"), footer: L10n.text("Named like music sources. Add one to use its search and charts in Music.")) {
+                if rows.suggested.count > 1 {
+                    SettingsActionRow(symbol: "arrow.down.circle", title: L10n.text("Install All (%lld)", rows.suggested.count)) {
+                        withAnimation(.smooth) {
+                            store.setMediaKind(.music, for: rows.suggested.map { (site: $0.site, origin: $0.origin) })
+                        }
+                    }
+                    .accessibilityIdentifier("music.spiders.addAll")
+                }
                 ForEach(rows.suggested) { row in suggestedRow(row) }
             }
         }
@@ -232,6 +240,8 @@ struct MusicSourceEmptyState: View {
     var addedCount: Int { get }
     func add(address text: String)
     func add(files: [URL])
+    /// The picker itself failed, or handed over nothing: shown on the sheet, not dropped (#8652's comic fix, for music).
+    func reportImportFailure(_ message: String)
 }
 
 extension MusicLXSourcesModel: MusicSourceAdding {}
@@ -322,7 +332,12 @@ struct MusicSourceAddSheet<Model: MusicSourceAdding>: View {
         // The copying picker, as subscription imports use: in a sideloaded app run inside another one
         // (LiveContainer) the plain picker greys local files out, so an LX script can't be chosen (#7051).
         .copyingFileImporter(isPresented: $importing, allowedContentTypes: fileTypes, allowsMultipleSelection: true) { result in
-            if case .success(let files) = result { model.add(files: files) }
+            switch result {
+            case .success(let files) where !files.isEmpty: model.add(files: files)
+            case .success: model.reportImportFailure(L10n.text("Import failed: %@", L10n.text("No file was handed over.")))
+            case .failure(let error as CocoaError) where error.code == .userCancelled: break
+            case .failure(let error): model.reportImportFailure(L10n.text("Import failed: %@", error.localizedDescription))
+            }
         }
         .onAppear { startCount = model.addedCount; focused = true }
         .onChange(of: model.addedCount) { _, count in if count > startCount { dismiss() } }
@@ -369,6 +384,13 @@ struct MusicLXSourcesPageContent: View {
                     }
                 }
                 SettingsGroup(footer: MusicLXSourcesModel.note) {
+                    if model.updateCount > 0 {
+                        Button { model.updateAll() } label: {
+                            FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update All (%lld)", model.updateCount))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .formRowButton().tint(.primary).disabled(model.busy)
+                    }
                     if let message = model.message, !adding { MusicSourceMessage(text: message, failed: model.failed) }
                     addSheet(Button { adding = true } label: {
                         FormLabel(symbol: "plus", tint: kind.tint, title: L10n.text("Add Source…")).frame(maxWidth: .infinity, alignment: .leading)
@@ -381,6 +403,7 @@ struct MusicLXSourcesPageContent: View {
 
     private func addSheet(_ content: some View) -> some View {
         content
+            .onReceive(NotificationCenter.default.publisher(for: LXSourceLibrary.changed)) { _ in model.reload() }
             #if DEBUG
             // `-qaMusicSourcesAdd 1`: the Add sheet, open.
             .task { if UserDefaults.standard.bool(forKey: "qaMusicSourcesAdd") { try? await Task.sleep(for: .seconds(1)); adding = true } }
@@ -546,6 +569,13 @@ struct MusicExtensionsPageContent: View {
                     ForEach(model.items) { item in card(item) }
                 }
                 SettingsGroup(footer: MusicExtensionsModel.note) {
+                    if model.updateCount > 0 {
+                        Button { model.updateAll() } label: {
+                            FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update All (%lld)", model.updateCount))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .formRowButton().tint(.primary).disabled(model.busy)
+                    }
                     if let message = model.message, !adding { MusicSourceMessage(text: message, failed: model.failed) }
                     addSheet(Button { adding = true } label: {
                         FormLabel(symbol: "plus", tint: kind.tint, title: L10n.text("Add Extension…")).frame(maxWidth: .infinity, alignment: .leading)
@@ -559,6 +589,7 @@ struct MusicExtensionsPageContent: View {
     /// The Add sheet, and the Music page's shelves fetched again after a change.
     private func addSheet(_ content: some View) -> some View {
         content
+            .onReceive(NotificationCenter.default.publisher(for: MusicExtensionLibrary.changed)) { _ in model.reload() }
             #if DEBUG
             .task { if UserDefaults.standard.bool(forKey: "qaMusicSourcesAdd") { try? await Task.sleep(for: .seconds(1)); adding = true } }
             #endif
@@ -591,6 +622,10 @@ struct MusicExtensionsPageContent: View {
         .padding(.vertical, 4)
         .opacity(item.enabled ? 1 : 0.6)
         .contextMenu {
+            if item.origin != nil {
+                Button { model.update(item) } label: { Label(L10n.text("Update"), menuIcon: "arrow.clockwise") }
+                    .disabled(model.busy)
+            }
             Button(role: .destructive) { model.remove(item) } label: { Label(L10n.text("Remove"), menuIcon: "trash") }
         }
         .swipeActions {
@@ -626,14 +661,28 @@ struct MusicExtensionDetail: View {
                 SettingsGroup {
                     MusicSourceHeader(name: item.name, byline: Self.byline(item), summary: item.summary)
                 }
-                SettingsGroup {
+                SettingsGroup(footer: model.message) {
                     Toggle(isOn: model.enabled(item)) { FormLabel(symbol: "power", tint: .green, title: L10n.text("Use This Extension")) }
                         .settingsSwitch()
                     let abilities = Self.abilities(item)
                     if !abilities.isEmpty {
                         FormLabel(symbol: "checklist", tint: MusicSourceKind.extensions.tint, title: L10n.text("Can Do"), subtitle: abilities.joined(separator: " · "))
                     }
+                    // Search this extension alone (#9161): Music search asks every enabled extension at once,
+                    // so one extension's own results couldn't be seen by themselves.
+                    if item.enabled, item.has("search") {
+                        RouteLink { MusicExtensionSearchPage(item: item) } label: {
+                            FormLabel(symbol: "magnifyingglass", tint: .blue, title: L10n.text("Search in This Extension"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .formRowButton().tint(.primary)
+                    }
                     if let origin = item.origin {
+                        Button { model.update(item) } label: {
+                            FormLabel(symbol: "arrow.clockwise", tint: .blue, title: model.busy ? L10n.text("Updating…") : L10n.text("Update"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .formRowButton().tint(.primary).disabled(model.busy)
                         FormLabel(symbol: "link", tint: .gray, title: L10n.text("Address"), subtitle: origin.absoluteString)
                             .textSelection(.enabled)
                     }
@@ -655,6 +704,45 @@ struct MusicExtensionDetail: View {
                 }
             }
         }
+    }
+}
+
+/// One extension's own search (#9161): the same search model Music uses, over a catalog of just this
+/// extension, so its results show by themselves. Tapping a song plays it with the rest as its queue.
+private struct MusicExtensionSearchPage: View {
+    let item: MusicExtension
+    @Environment(Store.self) private var store
+    @State private var query = ""
+    @State private var search: MusicSearchModel
+
+    init(item: MusicExtension) {
+        self.item = item
+        _search = State(initialValue: MusicSearchModel(catalogs: [MusicExtensionCatalog(only: item.id)]))
+    }
+
+    var body: some View {
+        List {
+            if search.busy, search.results.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(L10n.text("Searching…")).foregroundStyle(.secondary)
+                }
+            } else if search.failed {
+                Text(L10n.text("This extension didn't answer. Try again in a moment.")).foregroundStyle(.secondary)
+            } else if search.empty {
+                Text(L10n.text("No songs found.")).foregroundStyle(.secondary)
+            }
+            ForEach(search.results) { track in
+                MusicTrackRow(track: track) {
+                    let index = search.results.firstIndex(of: track) ?? 0
+                    store.music.play(MusicQueue(tracks: search.results, start: index, source: item.name))
+                }
+            }
+        }
+        .navigationTitle(item.name)
+        .searchable(text: $query, prompt: Text(L10n.text("Song or artist")))
+        .onChange(of: query) { _, text in search.search(text) }
+        .onSubmit(of: .search) { search.search(query, immediately: true) }
     }
 }
 

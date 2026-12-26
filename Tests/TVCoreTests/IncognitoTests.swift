@@ -106,3 +106,106 @@ private func context(_ episode: String = "1") -> PlaybackHistoryContext {
     library.recordPlayback(id: "e1", profile: "main", position: 60, duration: 600)
     #expect(library.item(id: "e1")?.watchProgress?["main"]?.position == 60)
 }
+
+@Test func incognitoNeitherCreatesNorClearsTitlePictures() throws {
+    let defaults = try #require(UserDefaults(suiteName: "picture-\(UUID())"))
+    let mode = try freshIncognito()
+    func pick(_ fill: VideoFill, _ scope: String) {
+        TitlePicture.remember(fill: fill, aspect: .original, for: scope, globalFill: .fit, globalAspect: .original,
+                              defaults: defaults, incognito: mode)
+    }
+    pick(.fill, "saved")
+    mode.isOn = true
+    pick(.fit, "saved")
+    pick(.fill, "private")
+    #expect(TitlePicture.picture(for: "saved", defaults: defaults)?.fill == .fill)
+    #expect(TitlePicture.picture(for: "private", defaults: defaults) == nil)
+}
+
+@Test func incognitoNeitherCreatesNorClearsPerTitleChoices() throws {
+    let defaults = try #require(UserDefaults(suiteName: "choices-\(UUID())"))
+    let mode = try freshIncognito()
+    let chinese = TrackLabel.Option(displayName: "简体中文", language: "zh", title: "简体中文")
+    let english = TrackLabel.Option(displayName: "English", language: "en", title: "English")
+    TitleSpeed.remember(2, for: "saved", defaults: defaults, settings: defaults, incognito: mode)
+    TitleChoice.remember(season: 2, for: "saved", defaults: defaults, incognito: mode)
+    TitleChoice.remember(source: "saved-source", for: "saved", defaults: defaults, incognito: mode)
+    SubtitleChoice.remember(chinese, for: "saved", source: "site", in: defaults, incognito: mode)
+    AudioChoice.remember(english, for: "saved", source: "site", in: defaults, incognito: mode)
+
+    mode.isOn = true
+    // Neither a new title's choices nor a change (or clearing) of the saved title's is written.
+    TitleSpeed.remember(1, for: "saved", defaults: defaults, settings: defaults, incognito: mode)
+    TitleSpeed.remember(2, for: "private", defaults: defaults, settings: defaults, incognito: mode)
+    TitleChoice.remember(season: 3, for: "saved", defaults: defaults, incognito: mode)
+    TitleChoice.remember(source: "private-source", for: "private", defaults: defaults, incognito: mode)
+    SubtitleChoice.remember(english, for: "saved", source: "site", in: defaults, incognito: mode)
+    SubtitleChoice.rememberLanguage(of: english, source: "site", in: defaults, incognito: mode)
+    AudioChoice.remember(chinese, for: "saved", source: "site", in: defaults, incognito: mode)
+    AudioChoice.remember(UngroupedAudio.Choice(id: 3, name: "Italiano", language: "it"),
+                         for: "private", in: defaults, incognito: mode)
+
+    #expect(TitleSpeed.speed(for: "saved", defaults: defaults) == 2)
+    #expect(TitleSpeed.speed(for: "private", defaults: defaults) == nil)
+    #expect(TitleChoice.season(for: "saved", defaults: defaults) == 2)
+    #expect(TitleChoice.source(for: "saved", defaults: defaults) == "saved-source")
+    #expect(TitleChoice.source(for: "private", defaults: defaults) == nil)
+    #expect(SubtitleChoice.language(for: "saved", source: "site", in: defaults)?.language == "zh")
+    #expect(AudioChoice.preference(for: "saved", source: "site", in: defaults)?.language == "en")
+    #expect(AudioChoice.preference(for: "private", in: defaults)?.language == "en")
+}
+
+@Test func incognitoCanCoverOneKindAtATime() throws {
+    let defaults = try #require(UserDefaults(suiteName: "incognito-\(UUID().uuidString)"))
+    let incognito = Incognito(defaults: defaults)
+    incognito.set(.manga, covered: true)
+    #expect(incognito.isOn && incognito.covers(.manga))
+    #expect(!incognito.remembers(.manga) && incognito.remembers(.novels) && incognito.remembers)
+    // The choice is saved, and the plain switch older builds read stays on.
+    #expect(Incognito(defaults: defaults).scopes == [.manga])
+    #expect(defaults.bool(forKey: Incognito.defaultsKey))
+    incognito.set(.manga, covered: false)
+    #expect(!incognito.isOn && incognito.remembers(.manga))
+    // The plain switch still covers everything.
+    incognito.isOn = true
+    #expect(incognito.scopes == Set(Incognito.Scope.allCases) && !incognito.remembers)
+}
+
+@Test func incognitoReadsAnOlderBuildsPlainSwitchAsEverything() throws {
+    let defaults = try #require(UserDefaults(suiteName: "incognito-\(UUID().uuidString)"))
+    defaults.set(true, forKey: Incognito.defaultsKey)
+    let incognito = Incognito(defaults: defaults)
+    #expect(incognito.scopes == Set(Incognito.Scope.allCases))
+}
+
+/// An audiobook is a novel, though it plays in the music player and has a line in Playback History (#4749).
+@Test @MainActor func incognitoTakesAudiobooksForNovels() throws {
+    let defaults = try #require(UserDefaults(suiteName: "incognito-\(UUID().uuidString)"))
+    let incognito = Incognito(defaults: defaults)
+    let book = NovelBook(sourceKey: "s", url: "https://example.com/b", name: "Book", isAudio: true)
+    let queue = NovelListening.queue(book: book, chapters: [NovelChapter(index: 0, title: "1", url: "https://example.com/1")], from: 0)
+    let track = try #require(queue.tracks.first), audiobook = try #require(track.source?.context)
+    let film = context()
+    #expect(Incognito.Scope.of(audiobook) == .novels && Incognito.Scope.of(film) == .video && Incognito.Scope.of(nil) == .video)
+
+    let file = FileManager.default.temporaryDirectory.appending(path: "history-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let history = PlaybackHistory(file: file)
+    history.incognito = incognito
+    let music = MusicLibrary(file: nil)
+    music.incognito = incognito
+    incognito.set(.novels, covered: true)
+    history.record(audiobook, position: 60, duration: 600)
+    history.record(film, position: 60, duration: 600)
+    music.recordPlay(track)
+    music.saveResumePoint(MusicResumePoint(queue: queue, position: 5))
+    #expect(history.entries.map(\.context) == [film] && music.history.isEmpty && music.resumePoint == nil)
+    #expect(incognito.sessionID == nil)
+
+    incognito.scopes = [.video]
+    let session = try #require(incognito.sessionID)
+    history.record(audiobook, position: 60, duration: 600)
+    #expect(history.entries.contains { $0.context == audiobook })
+    incognito.set(.manga, covered: true)
+    #expect(incognito.sessionID == session)
+}

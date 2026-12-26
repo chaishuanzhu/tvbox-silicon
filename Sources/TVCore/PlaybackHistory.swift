@@ -1,6 +1,22 @@
 import Foundation
 import Observation
 
+/// How big Playback History draws its posters (#6227). Medium is the grid the page always had; on an iPhone Large is
+/// two to a row and Small four, so each choice looks different.
+public enum HistoryPosterSize: String, CaseIterable, Identifiable, Sendable {
+    case large, medium, small
+    public static let key = "history.posterSize"
+    public var id: String { rawValue }
+    /// The narrowest a poster may be, from the width the platform's poster grids use.
+    public func minimumWidth(standard: Double) -> Double {
+        switch self {
+        case .large: (standard * 1.3).rounded()
+        case .medium: standard
+        case .small: (standard * 0.73).rounded()
+        }
+    }
+}
+
 /// Settings → Watch Now: History and Continue Watching add the file's size and picture quality to an episode's
 /// number, read from its file name ("第1集 · 5.4GB · 2160p", #595). Off by default.
 public enum HistoryFileDetails {
@@ -34,9 +50,24 @@ public struct PlaybackHistoryContext: Codable, Hashable, Sendable {
         return [place, sourceKey, videoID, videoName].joined(separator: "\u{1F}")
     }
 
+    /// The video's name as shown, following the season line being watched (#9058, `SeasonTitles.title(_:following:)`).
+    /// Identity (`id`, `titleKey`, sync) keeps the saved name.
+    public var displayVideoName: String { SeasonTitles.title(videoName, following: episodeFlag) }
+
     /// The title the player shows: the video and its episode, except when the two
     /// are the same and would read twice ("第1集 · 第1集", #2363).
-    public var displayName: String { Self.displayName(video: videoName, episode: episodeName) }
+    public var displayName: String { Self.displayName(video: displayVideoName, episode: episodeName) }
+
+    /// The player header's visible name, distinct from the stored catalog/history identity. If the catalog title
+    /// is exactly the line's first video's name and the current video is unnumbered, lead with the current video
+    /// alone: otherwise the unchanged first title fills the marquee before its new episode text can be seen (#9012).
+    public func playerTitle(linesNamedAfterFirstEpisode: Set<String>) -> String {
+        let episode = episodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard linesNamedAfterFirstEpisode.contains(episodeFlag), !episode.isEmpty,
+              episode != videoName.trimmingCharacters(in: .whitespacesAndNewlines),
+              TMDBMatch.episodeNumber(episode) == nil else { return displayName }
+        return episode
+    }
 
     /// "video · episode", or one of them when the other is empty or the two are the same name.
     public static func displayName(video: String, episode: String, language: String? = nil) -> String {
@@ -107,6 +138,30 @@ public struct PlaybackHistoryContext: Codable, Hashable, Sendable {
         let line = Self.lineFamily(episodeFlag)
         let renumbered = episodes.filter { $0.flag != episodeFlag && Self.lineFamily($0.flag) == line && $0.name == episodeName }
         return renumbered.count == 1 ? renumbered.first : nil
+    }
+
+    /// Only Continue Watching has a fresh, complete list to tell a renamed line from a partial result.
+    public func resumeEpisode(inFreshDetail episodes: [Episode]) -> Episode? {
+        if let match = episode(in: episodes) { return match }
+        // A source renames its episode files outright ("[1.5GB]1-4K.mp4" becomes "E01.mp3", #8588): the saved
+        // name is gone from its own line, but the episode number is still there, and only once. A number two
+        // episodes of the line share identifies neither, so that stays a miss, as does a number only another
+        // line carries.
+        if let number = CatalogDanmakuMatcher.episodeNumber(episodeName) {
+            let sameLine = episodes.filter { $0.flag == episodeFlag && CatalogDanmakuMatcher.episodeNumber($0.name) == number }
+            if sameLine.count == 1 { return sameLine.first }
+            if !sameLine.isEmpty { return nil }
+        }
+        guard !episodeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !episodes.contains(where: { $0.flag == episodeFlag }) else { return nil }
+        let named = episodes.filter { $0.name == episodeName }
+        if named.count == 1 { return named.first }
+        // The line itself was renumbered among a drive's shares and its files renamed with it: the number,
+        // once across that line family, is what is left to go by.
+        guard let number = CatalogDanmakuMatcher.episodeNumber(episodeName) else { return nil }
+        let line = Self.lineFamily(episodeFlag)
+        let family = episodes.filter { Self.lineFamily($0.flag) == line && CatalogDanmakuMatcher.episodeNumber($0.name) == number }
+        return family.count == 1 ? family.first : nil
     }
 
     /// A line's name without the share number a drive aggregator adds when a drive has more than one share
@@ -205,6 +260,16 @@ public struct PlaybackHistoryEntry: Identifiable, Codable, Hashable, Sendable {
         return line.count == 1 && episodes.filter { $0.flag == context.episodeFlag }.count <= 1 ? resumePosition : nil
     }
 
+    /// Where `episode` starts when it is picked while `playing` plays, which was asked to start at `start`: from the
+    /// saved `entry` when that is about `playing`. A line that failed before it showed anything saved nothing, and the
+    /// entry is still the line before it: the next line then starts where the failed one was to start, not at 0 (#8691).
+    public static func resumePosition(for episode: Episode, among episodes: [Episode], after playing: PlaybackHistoryContext,
+                                      startedAt start: Double?, saved entry: PlaybackHistoryEntry?) -> Double? {
+        if let entry, entry.context.episodeID == playing.episodeID { return entry.resumePosition(for: episode, among: episodes) }
+        guard let start, start.isFinite else { return nil }
+        return PlaybackHistoryEntry(context: playing, position: start, duration: 0, updatedAt: .now).resumePosition(for: episode, among: episodes)
+    }
+
     /// What Continue plays on the video's page: the episode watched last, or, once that one is finished, the next
     /// one on its line. Nil when the details no longer list it or a finished episode was the line's last, so
     /// Play starts the line instead.
@@ -241,6 +306,20 @@ extension PlaybackHistoryEntry {
     public func favoriteItem() -> FavoriteItem { context.favoriteItem() }
 }
 
+/// Watch Now's Up Next hero and Continue Watching shelf (#7932), worked out together so they always list the same
+/// titles: every visible record not marked watched as a whole, newest first. An episode played to its end is
+/// finished (`completed`) but stays in Continue Watching until the whole title is marked watched (`isWatched`), so
+/// Up Next keeps it instead of dropping it and showing an earlier, unfinished episode in its place.
+public enum WatchNowQueue {
+    public static func continueWatching(_ entries: [PlaybackHistoryEntry]) -> [PlaybackHistoryEntry] {
+        entries.filter { !$0.isWatched }
+    }
+
+    public static func upNext(_ entries: [PlaybackHistoryEntry], limit: Int = 5) -> [PlaybackHistoryEntry] {
+        Array(continueWatching(entries).prefix(limit))
+    }
+}
+
 /// Shared by the library and player, bounded and atomically persisted outside
 /// UserDefaults so a growing history does not hit its size limit: one row per title in the profile's `UserDatabase`,
 /// or, without one, a JSON file.
@@ -256,6 +335,7 @@ extension PlaybackHistoryEntry {
     @ObservationIgnored private var persistenceRevision: UInt64 = 0
     @ObservationIgnored private var entriesRevision: UInt64 = 0
     private let cache: MediaCache
+    private let log: Diagnostics
     private let defaults: UserDefaults
     /// Called after the history changes here (not after `adopt`), for iCloud sync.
     @ObservationIgnored public var onChange: (@MainActor () -> Void)?
@@ -265,22 +345,22 @@ extension PlaybackHistoryEntry {
     /// `file`: the JSON file the history was kept in (build 82 and earlier), read once into `database` and kept as it is,
     /// and where it is saved again when `database` can't be opened. `database`: the profile's `UserDatabase`; none
     /// keeps the history in `file`. Without `file`, the main profile's: both default.
-    public init(file: URL? = nil, database: URL? = nil, cache: MediaCache = .shared, defaults: UserDefaults = .standard) {
-        self.cache = cache; self.defaults = defaults
+    public init(file: URL? = nil, database: URL? = nil, cache: MediaCache = .shared, defaults: UserDefaults = .standard,
+                log: Diagnostics = .shared) {
+        self.cache = cache; self.defaults = defaults; self.log = log
         #if os(tvOS)
         let directory = URL.cachesDirectory
         #else
         let directory = URL.applicationSupportDirectory
         #endif
         self.file = file ?? directory.appending(path: "playback-history-v1.json")
-        self.persistence = PlaybackHistoryPersistence.writer(for: self.file, database: file == nil ? database ?? UserDatabase.mainURL : database)
+        self.persistence = PlaybackHistoryPersistence.writer(for: self.file, database: file == nil ? database ?? UserDatabase.mainURL : database, log: log)
         if let latest = persistence.latestEntries {
             entries = latest; entriesRevision = persistence.latestRevision
         } else if let saved = persistence.load() {
             entries = Self.normalized(saved)
-        } else if let data = try? Data(contentsOf: self.file), data.count <= 2 * 1024 * 1024,
-           let decoded = try? JSONDecoder().decode([PlaybackHistoryEntry].self, from: data) {
-            entries = Self.normalized(decoded)
+        } else if let saved = PlaybackHistoryPersistence.entries(inFile: self.file, log: log) {
+            entries = saved
         }
         prioritizeCaches()
     }
@@ -293,7 +373,7 @@ extension PlaybackHistoryEntry {
     }
 
     public func record(_ context: PlaybackHistoryContext, position: Double, duration: Double, now: Date = Date()) {
-        guard incognito.remembers else { return }
+        guard incognito.remembers(.of(context)) else { return skipped("incognito") }
         refreshPendingEntries()
         guard position.isFinite, position >= 1, duration.isFinite, duration >= 0 else { return }
         // A real local playback change follows the history already seen, even when this device's clock is behind.
@@ -302,14 +382,29 @@ extension PlaybackHistoryEntry {
         let changedAt = previous.map { max(now, $0.updatedAt.addingTimeInterval(0.001)) } ?? now
         let entry = PlaybackHistoryEntry(context: context, position: duration > 0 ? min(position, duration) : position,
                                          duration: duration, updatedAt: changedAt).carryingWatchedEpisodes(from: previous)
-        guard Self.valid(entry) else { return }
+        guard Self.valid(entry) else { return skipped(context.sourceKey.isEmpty ? "no source" : context.videoID.isEmpty ? "no video id" : "no valid time") }
+        skippedFor = nil
         if let old = previous, old.context == context,
            abs(old.position - entry.position) < 0.25, old.duration == duration { return }
         insert(entry)
     }
 
+    /// Why the last playback was not recorded; nil once one is.
+    @ObservationIgnored private var skippedFor: String?
+    /// Notes in the diagnostic log why playing records nothing, once until something is recorded again: a player saves
+    /// every few seconds. Never what was played.
+    private func skipped(_ reason: String) {
+        guard skippedFor != reason else { return }
+        skippedFor = reason
+        log.record(.info, "history", "playback not recorded: \(reason)")
+    }
+
+    /// The year's log on this device (`YearLogStore`), which this history writes to: the main profile's.
+    @ObservationIgnored public var year: YearLogStore?
+
     /// `entry` as the newest line of its title, within the limit.
     private func insert(_ entry: PlaybackHistoryEntry) {
+        year?.watched(entry)
         entries.removeAll { $0.id == entry.id }
         entries.insert(entry, at: 0)
         let dropped = entries.dropFirst(Self.limit)
@@ -350,7 +445,7 @@ extension PlaybackHistoryEntry {
     /// title watched as well, which takes it out of Continue Watching until it is played again. A known length is kept;
     /// else one second stands for it, enough for `completed`.
     public func markWatched(_ context: PlaybackHistoryContext, title: Bool = false, now: Date = Date()) {
-        guard incognito.remembers else { return }
+        guard incognito.remembers(.of(context)) else { return }
         refreshPendingEntries()
         let previous = entries.first { $0.id == context.id }
         let known = previous.flatMap { $0.context.episodeID == context.episodeID && $0.context.episodeFlag == context.episodeFlag ? $0.duration : nil } ?? 0
@@ -373,20 +468,38 @@ extension PlaybackHistoryEntry {
     }
 
     public func remove(_ id: String) { remove(Set([id])) }
+    /// Removes only these rows, without removing another subscription copy of the same title.
+    public func removeExact(_ ids: Set<String>) {
+        refreshPendingEntries()
+        guard !ids.isEmpty else { return }
+        year?.forgetVideos(entries.filter { ids.contains($0.id) }.map(\.context))
+        for entry in entries where ids.contains(entry.id) { clean(entry) }
+        entries.removeAll { ids.contains($0.id) }
+        persist(); onChange?()
+    }
     /// Removing a line removes the title's copies under other addresses too, which the line stood for (#2064).
     public func remove(_ ids: Set<String>) {
         refreshPendingEntries()
         let titles = Set(entries.filter { ids.contains($0.id) }.map(\.context.titleKey))
         let removed = { (entry: PlaybackHistoryEntry) in ids.contains(entry.id) || titles.contains(entry.context.titleKey) }
+        year?.forgetVideos(entries.filter(removed).map(\.context))
         for entry in entries where removed(entry) { clean(entry) }
         entries.removeAll(where: removed); persist(); onChange?()
     }
-    public func clear() { refreshPendingEntries(); for entry in entries { clean(entry) }; entries.removeAll(); persist(); onChange?() }
+    public func clear() { refreshPendingEntries(); year?.forgetAll(.video); for entry in entries { clean(entry) }; entries.removeAll(); persist(); onChange?() }
 
-    /// Watched titles whose source is not hidden, one line per title (#2064). When a title sits under two subscription
-    /// addresses, the newest line shows, unless only an older one `opens` (its source is on this device): then that one.
-    public func visibleEntries(hiding hidden: HiddenSources, opens: ((PlaybackHistoryContext) -> Bool)? = nil) -> [PlaybackHistoryEntry] {
-        Self.oneLinePerTitle(hidden.isEmpty ? entries : entries.filter { !hidden.contains($0.context) }, opens: opens)
+    /// Watched titles whose source is not hidden, and whose source the viewer did not hide from the history only
+    /// (`HiddenHistorySources`, #4497), one line per title (#2064). When a title sits under two subscription addresses,
+    /// the newest line shows, unless only an older one `opens` (its source is on this device): then that one.
+    /// `mergingSources` folds a show watched on several sources into one line the same way (#5069, `oneLinePerShow`).
+    public func visibleEntries(hiding hidden: HiddenSources, excludingHistory historyHidden: HiddenHistorySources? = nil,
+                               mergingSources: Bool = false,
+                               opens: ((PlaybackHistoryContext) -> Bool)? = nil) -> [PlaybackHistoryEntry] {
+        var visible = entries
+        if let historyHidden, !historyHidden.isEmpty { visible = visible.filter { !historyHidden.contains($0.context) } }
+        if !hidden.isEmpty { visible = visible.filter { !hidden.contains($0.context) } }
+        let lines = Self.oneLinePerTitle(visible, opens: opens)
+        return mergingSources ? Self.oneLinePerShow(lines, opens: opens) : lines
     }
 
     /// Where an episode stopped on another source's copy of this title (#5388): a page reached after switching sources

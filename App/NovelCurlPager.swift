@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import TVCore
 import UIKit
 
 /// A turn asked for by a tap or the chapter's end, played with the curl.
@@ -12,7 +13,9 @@ struct NovelCurlRequest: Equatable {
 /// the slide turn draws. A finger drags the corner; taps stay the reader's (sides turn, the middle shows the controls)
 /// and come in as `request`, so UIKit's own tap-to-turn is off. Only the pages on screen and the one being turned to
 /// are made, as the slide turn does. The leaf is double-sided, its back blank paper in the page colour: single-sided,
-/// UIKit shows the front mirrored through white paper, glaring against a dark page (#7268).
+/// UIKit shows the front mirrored through white paper, glaring against a dark page (#7268). With the edge spine
+/// UIKit takes the front alone when the page is set without a turn and the front with the leaf's back for an
+/// animated turn (`NovelCurlPageSet`); any other count raises NSInvalidArgumentException (#7892, #8149).
 struct NovelCurlPager: UIViewControllerRepresentable {
     let place: NovelPlace
     let key: NovelPageKey
@@ -21,6 +24,8 @@ struct NovelCurlPager: UIViewControllerRepresentable {
     let paper: Color
     /// The place one screen on or back, nil at the book's ends or before the next chapter is fetched.
     let step: (NovelPlace, Bool) -> NovelPlace?
+    /// Swipe from Side Edges to Go Back is on: such a drag must not curl the page as well.
+    var guardsEdges = false
     let page: (NovelPlace) -> AnyView
     /// A turn finished on this place.
     let moved: (NovelPlace) -> Void
@@ -30,18 +35,24 @@ struct NovelCurlPager: UIViewControllerRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIViewController(context: Context) -> UIPageViewController {
-        let controller = UIPageViewController(transitionStyle: .pageCurl, navigationOrientation: .horizontal)
-        controller.isDoubleSided = true
+        // The spine is pinned at the edge when the controller is made (`spineLocation` is read-only after), and the
+        // flag is set after it, so the leaf stays double-sided in every orientation.
+        let controller = UIPageViewController(transitionStyle: .pageCurl, navigationOrientation: .horizontal,
+                                              options: [.spineLocation: NSNumber(value: UIPageViewController.SpineLocation.min.rawValue)])
+        controller.isDoubleSided = NovelCurlPageSet.reader.isDoubleSided
         controller.dataSource = context.coordinator
         controller.delegate = context.coordinator
         for recognizer in controller.gestureRecognizers where recognizer is UITapGestureRecognizer { recognizer.isEnabled = false }
+        let edge = UIPanGestureRecognizer()
+        edge.cancelsTouchesInView = false
+        edge.delegate = context.coordinator
+        controller.view.addGestureRecognizer(edge)
+        for recognizer in controller.gestureRecognizers where recognizer is UIPanGestureRecognizer { recognizer.require(toFail: edge) }
         controller.view.backgroundColor = UIColor(paper)
         context.coordinator.parent = self
         context.coordinator.handled = request.id
         context.coordinator.key = key
-        // The spine is at the edge (.min), so UIKit takes the front alone; the back is the next side
-        // in the data source's sequence. Handing it both raises NSInvalidArgumentException.
-        controller.setViewControllers([context.coordinator.host(place)],
+        controller.setViewControllers(pageSet(place, in: controller, coordinator: context.coordinator, back: nil),
                                       direction: .forward, animated: false)
         return controller
     }
@@ -54,7 +65,7 @@ struct NovelCurlPager: UIViewControllerRepresentable {
         if coordinator.key != key || coordinator.shown(controller) != place {
             // Another chapter opened, or the type changed: the page is set again where reading is.
             coordinator.key = key
-            controller.setViewControllers([coordinator.host(place)],
+            controller.setViewControllers(pageSet(place, in: controller, coordinator: coordinator, back: nil),
                                           direction: .forward, animated: false)
         } else {
             // The page on screen keeps up with the reader (its controls hide the running head and the page count),
@@ -68,13 +79,26 @@ struct NovelCurlPager: UIViewControllerRepresentable {
             coordinator.handled = request.id
             guard let target = step(place, request.forward) else { return }
             coordinator.animating = true
-            // The page turned to alone; the back of the leaf being turned is the data source's
-            // next side after that leaf's front, in either direction.
-            controller.setViewControllers([coordinator.host(target)], direction: request.forward ? .forward : .reverse, animated: true) { [weak coordinator] _ in
+            // Front of the page turned to, and the blank back of the leaf turning away: the two
+            // controllers UIKit needs for a double-sided leaf with the edge spine.
+            let pages = pageSet(target, in: controller, coordinator: coordinator,
+                                back: request.forward ? place : target)
+            controller.setViewControllers(pages, direction: request.forward ? .forward : .reverse, animated: true) { [weak coordinator] _ in
                 coordinator?.animating = false
                 coordinator?.parent?.moved(target)
             }
         }
+    }
+
+    /// The front alone when the page is set without a turn (`back` nil), or the front together with the blank
+    /// back of the leaf turning away for an animated turn of the double-sided leaf. The count follows the
+    /// controller's own flag at the moment of the call, as UIKit checks it (`NovelCurlPageSet`): two without a
+    /// turn closed the reader on opening a book (builds 95 and 97), one with a turn on the first tap (build 96).
+    private func pageSet(_ place: NovelPlace, in controller: UIPageViewController, coordinator: Coordinator,
+                         back: NovelPlace?) -> [Host] {
+        let set: NovelCurlPageSet = controller.isDoubleSided ? .leafWithBack : .single
+        guard set.viewControllerCount(animated: back != nil) == 2, let back else { return [coordinator.host(place)] }
+        return [coordinator.host(place), coordinator.back(back)]
     }
 
     /// One side of a page, hosted for UIKit; it lays out edge to edge as the slide pages do.
@@ -92,11 +116,25 @@ struct NovelCurlPager: UIViewControllerRepresentable {
         @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
     }
 
-    @MainActor final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    @MainActor final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
         var parent: NovelCurlPager?
         var key: NovelPageKey?
         var handled = 0
         var animating = false
+
+        // The edge guard: only touches in a side edge, only while the back gesture is on, only drags inward.
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard parent?.guardsEdges == true, let view = recognizer.view else { return false }
+            let point = touch.location(in: view)
+            return NovelBackGesture.inLeadingEdge(point) || NovelBackGesture.inTrailingEdge(point, in: view.bounds.size)
+        }
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer, let view = pan.view else { return true }
+            let velocity = pan.velocity(in: view)
+            guard abs(velocity.x) > abs(velocity.y) else { return false }
+            return (pan.location(in: view).x < view.bounds.midX) == (velocity.x > 0)
+        }
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 
         func host(_ place: NovelPlace) -> Host {
             let host = Host(place: place, rootView: parent?.page(place) ?? AnyView(EmptyView()))
@@ -134,6 +172,13 @@ struct NovelCurlPager: UIViewControllerRepresentable {
         }
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
             neighbour(of: viewController, forward: true)
+        }
+        /// Keep the edge spine on rotation too, and reassert the double-sided flag UIKit may reset
+        /// while applying it. The reader is full screen in every orientation; it has no two-page spread.
+        func pageViewController(_ pageViewController: UIPageViewController,
+                                spineLocationFor orientation: UIInterfaceOrientation) -> UIPageViewController.SpineLocation {
+            pageViewController.isDoubleSided = NovelCurlPageSet.reader.isDoubleSided
+            return .min
         }
         func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
             animating = true

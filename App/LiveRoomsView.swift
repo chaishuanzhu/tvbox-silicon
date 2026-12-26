@@ -11,6 +11,7 @@ struct LivePlatformView: View {
     @State private var areas: [LiveArea] = []
     @State private var areaGroups: [LiveAreaGroup] = []
     @State private var selectedGroup: LiveAreaGroup?
+    @State private var showingFavorites = false
     @State private var area: LiveArea?
     @State private var rooms: [LiveRoom] = []
     @State private var page = 0
@@ -41,6 +42,17 @@ struct LivePlatformView: View {
         _searchable = State(initialValue: platform.searchable)
     }
 
+    /// The saved room address identifies its platform, including installed plugins; names and loaded rooms do not.
+    private var platformFavorites: [Channel] {
+        // If two platforms share a scheme, a saved address cannot distinguish them. Do not attribute it to either.
+        let owners = LivePlatform.all.filter { $0.scheme == platform.scheme }
+        guard owners.count == 1, owners.first?.id == platform.id else { return [] }
+        return store.favorites.liveChannels.filter {
+            $0.url.scheme?.lowercased() == platform.scheme && $0.url.host() == "room" &&
+                !$0.url.lastPathComponent.isEmpty && $0.url.lastPathComponent != "/"
+        }
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
@@ -51,6 +63,10 @@ struct LivePlatformView: View {
         .liveSearchable(searchable, text: $query, prompt: L10n.text("Search %@", platform.name))
         .screenTitle(platform.name)
         .onAppear { searchable = platform.searchable }
+        .onChange(of: platformFavorites.isEmpty) { _, empty in
+            if empty { showingFavorites = false }
+        }
+        .onChange(of: store.profile.id) { _, _ in showingFavorites = false }
         #if !os(tvOS)
         .toolbar { Button { reload() } label: { Image(systemName: "arrow.clockwise") }.disabled(loader != nil).accessibilityLabel(L10n.text("Refresh")) }
         #endif
@@ -88,17 +104,24 @@ struct LivePlatformView: View {
 
     private var areaPinScope: String { PinnedTabs.scope(kind: "livePlatform", owner: platform.id) }
     @ViewBuilder private var browse: some View {
+        let favorites = platformFavorites
+        let favoritesSelected = showingFavorites && !favorites.isEmpty
         if platform.account == "douyin" && !searchable { DouyinSignInBanner() }
-        if areaGroups.count > 1 {
-            ChipRow(scrollTo: selectedGroup?.id) {
+        if areaGroups.count > 1 || !favorites.isEmpty {
+            ChipRow(scrollTo: favoritesSelected ? "favorites" : selectedGroup.map { "group:" + $0.id }) {
                 // Lazy: a platform can list hundreds of categories, and hundreds of glass chips made at once in one
                 // glass container stuttered as the row scrolled (#3587). Only the chips in view are made.
                 GlassGroup(spacing: 8) {
                     LazyHStack(spacing: 8) {
+                        if !favorites.isEmpty {
+                            Chip(title: L10n.text("Favorites"), selected: favoritesSelected, symbol: "heart.fill") {
+                                showingFavorites.toggle()
+                            }.id("favorites")
+                        }
                         ForEach(store.pinnedTabs.arrange(areaGroups, scope: areaPinScope, id: \.id)) { group in
                             let pinned = store.pinnedTabs.contains(scope: areaPinScope, id: group.id)
-                            Chip(title: ContentText.display(group.name), selected: selectedGroup?.id == group.id, symbol: pinned ? "pin.fill" : nil) { select(group) }
-                                .id(group.id)
+                            Chip(title: ContentText.display(group.name), selected: !favoritesSelected && selectedGroup?.id == group.id, symbol: pinned ? "pin.fill" : nil) { select(group) }
+                                .id("group:" + group.id)
                                 .pinTabMenu(pinned: pinned) {
                                     store.pinnedTabs.toggle(scope: areaPinScope, id: group.id)
                                     if !pinned { select(group) }
@@ -107,9 +130,34 @@ struct LivePlatformView: View {
                     }
                 }.padding(.vertical, 4)
             }
-        } else if areaGroups.isEmpty && loader != nil {
+        }
+        if areaGroups.isEmpty && loader != nil && !favoritesSelected {
             ChipSkeletonRow()
         }
+        if favoritesSelected {
+            favoriteGrid(favorites)
+        } else {
+            areaContents
+        }
+    }
+
+    /// Use the saved channels, not a filtered page of the remote platform; saved rooms may be off air.
+    private func favoriteGrid(_ channels: [Channel]) -> some View {
+        let origin = store.importOrigin
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.cardMin), spacing: 12)], spacing: 12) {
+            ForEach(channels) { channel in
+                ChannelCard(channel: channel, showsStatus: true) { tapped in
+                    guard store.importOrigin == origin else { return }
+                    let current = platformFavorites
+                    guard let saved = current.first(where: { $0.id == tapped.id }) else { return }
+                    // With the favorites of every platform to switch through, not only this one's (#10109).
+                    store.watchFavorite(saved)
+                }
+            }
+        }.tvFocusSection()
+    }
+
+    @ViewBuilder private var areaContents: some View {
         if let selectedGroup, selectedGroup.isHierarchical, selectedGroup.areas.count > 1 {
             // Second-level areas pin within their own group, never across the platform's other groups.
             let subPinScope = areaPinScope + "|" + selectedGroup.id
@@ -162,7 +210,7 @@ struct LivePlatformView: View {
         if let feed, let area, LiveCatalog.isHome(area), feed.sections.count > 1 || !feed.banners.isEmpty {
             LiveHomeFeedView(feed: feed, areas: areas) { select($0) }
         } else {
-            LiveRoomGrid(rooms: rooms) { room in if room.id == rooms.last?.id { more() } }
+            LiveRoomGrid(rooms: rooms, pager: pager) { room in if room.id == rooms.last?.id { more() } }
         }
         if loader != nil && rooms.isEmpty { ProgressView().frame(maxWidth: .infinity).padding(.vertical, 60) }
         if loader == nil && error == nil && page > 0 && rooms.isEmpty {
@@ -221,12 +269,14 @@ struct LivePlatformView: View {
     }
 
     private func select(_ group: LiveAreaGroup) {
+        showingFavorites = false
         guard group.id != selectedGroup?.id, let first = defaultArea(in: group) else { return }
         selectedGroup = group
         selectArea(first)
     }
 
     private func select(_ value: LiveArea) {
+        showingFavorites = false
         guard value != area else { return }
         if let group = areaGroups.first(where: { $0.areas.contains(value) }) { selectedGroup = group }
         selectArea(value)
@@ -240,6 +290,12 @@ struct LivePlatformView: View {
 
     private func defaultArea(in group: LiveAreaGroup) -> LiveArea? {
         group.areas.first { ["全部", "all", "全部直播"].contains($0.name.lowercased()) } ?? group.areas.first
+    }
+
+    /// The rooms after those on the page, for the player's channel list.
+    private func pager() -> LiveRoomPager? {
+        guard !exhausted, page > 0, let area, !LiveCatalog.isHome(area) else { return nil }
+        return LiveRoomPager(after: page) { [platform] in try await LiveCatalog.rooms(platform, area: area, page: $0).map(\.channel) }
     }
 
     /// The next page of the selected area.
@@ -419,6 +475,7 @@ struct MenuDismissGuard {
 
 struct LiveRoomGrid: View {
     let rooms: [LiveRoom]
+    var pager: () -> LiveRoomPager? = { nil }
     var appeared: (LiveRoom) -> Void = { _ in }
     /// Shared across the grid: a menu opened on one card must swallow the tap aimed at another (#7324).
     @State private var menuGuard = MenuDismissGuard()
@@ -428,7 +485,7 @@ struct LiveRoomGrid: View {
         let unique = rooms.filter { seen.insert($0.id).inserted }
         LazyVGrid(columns: [GridItem(.adaptive(minimum: Layout.tileMin), spacing: Layout.cardSpacing)], spacing: Layout.gridRowSpacing) {
             ForEach(unique) { room in
-                LiveRoomCard(room: room, menuGuard: $menuGuard).onAppear { appeared(room) }
+                LiveRoomCard(room: room, rooms: unique, pager: pager, menuGuard: $menuGuard).onAppear { appeared(room) }
             }
         }
     }
@@ -448,8 +505,13 @@ struct LiveSearchResults: View {
     private var playlistSources: [LiveSource] { sources.filter { !$0.isBuiltIn } }
     private var channels: [Channel] {
         var seen = Set<String>()
+        // With Merge Channels Across Playlists on, the same channel from every playlist is
+        // one result (#7618): playback already gathers its lines from the other playlists
+        // and moves to the next on failure, so the repeats only bury the other channels.
+        let merging = LiveLineIndex.isOn
         return playlistSources.flatMap { playlists[$0.id] ?? [] }
-            .filter { $0.name.localizedCaseInsensitiveContains(query) && seen.insert($0.id).inserted }
+            .filter { $0.name.localizedCaseInsensitiveContains(query)
+                && seen.insert(merging ? LiveChannelName.key($0.name) : $0.id).inserted }
     }
     private var finished: Bool { !loadingPlaylists && platforms.allSatisfy { found[$0] != nil || failures[$0] != nil } }
 
@@ -504,8 +566,9 @@ struct LiveSearchResults: View {
 
     /// Plays a channel found here with the rest of its playlist to switch through in the player (#1172).
     private func watch(_ channel: Channel) {
-        let lists = playlistSources.map { (title: $0.name, channels: playlists[$0.id] ?? []) }
-        if let lineup = LiveLineup.first(holding: channel, in: lists) { store.watch(channel, in: lineup) } else { store.playing = channel }
+        // The playlist it is in goes with it, for Play Last Channel and the recent channels.
+        guard let source = playlistSources.first(where: { playlists[$0.id]?.contains { $0.id == channel.id } == true }) else { store.playing = channel; return }
+        store.watch(channel, in: LiveLineup(title: source.name, channels: playlists[source.id] ?? []), source: source)
     }
 
     private func section(_ platform: LivePlatform) -> some View {
@@ -535,6 +598,10 @@ struct LiveSearchResults: View {
 struct LiveRoomCard: View {
     @Environment(Store.self) private var store
     let room: LiveRoom
+    /// The rooms around this one, which travel with it into the player (#9135): its channel list and Previous/Next
+    /// Channel switch rooms without leaving, as a playlist's channels do.
+    var rooms: [LiveRoom] = []
+    var pager: () -> LiveRoomPager? = { nil }
     /// Set by the grid so a tap that only leaves the favorite menu doesn't open this room (#7324).
     @Binding var menuGuard: MenuDismissGuard
 
@@ -545,7 +612,17 @@ struct LiveRoomCard: View {
             // Leaving the long-press favorite menu is one tap; don't let it start playback too (#7324).
             if menuGuard.consumesTap() { return }
             #endif
-            store.playing = room.channel
+            // A favorite streamer switches among the favorites (#9135, #4995): in landscape the
+            // channel list is then the favorites, ready to hop between them. Any other room
+            // switches among the rooms it was picked from.
+            let lineup = rooms.count > 1 ? LiveLineup(title: L10n.text("Live Rooms"), channels: rooms.map(\.channel), isRooms: true, more: pager()) : nil
+            if store.favorites.liveChannels.contains(where: { $0.id == room.channel.id }) {
+                store.watchFavorite(room.channel, among: lineup)
+            } else if let lineup {
+                store.watch(room.channel, in: lineup)
+            } else {
+                store.playing = room.channel
+            }
         } label: {
             VStack(alignment: .leading, spacing: 8) {
                 Color.clear.aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -561,7 +638,7 @@ struct LiveRoomCard: View {
                     }
                     .coverOverlay(alignment: .bottomTrailing) {
                         if room.online > 0 {
-                            Label(room.online.formatted(.number.notation(.compactName)), systemImage: "person.2.fill")
+                            Label(room.online.formatted(.number.notation(.compactName).locale(L10n.locale)), systemImage: "person.2.fill")
                                 .font(.caption2.weight(.semibold)).foregroundStyle(.white).labelStyle(.titleAndIcon)
                                 .padding(.horizontal, 7).padding(.vertical, 3)
                                 .glassSurface(.regular.tint(.black.opacity(0.45)), in: Capsule()).padding(8)
@@ -707,7 +784,7 @@ struct LivePlatformCard: View {
                     // A phone's card has room for the audience only.
                     if !Self.compact || room.online == 0 { Text(ContentText.display(room.host.isEmpty ? room.title : room.host)).lineLimit(1) }
                     if room.online > 0 {
-                        Label(room.online.formatted(.number.notation(.compactName)), systemImage: "person.2.fill")
+                        Label(room.online.formatted(.number.notation(.compactName).locale(L10n.locale)), systemImage: "person.2.fill")
                             .labelStyle(.titleAndIcon).lineLimit(1).layoutPriority(1)
                     }
                 } else {

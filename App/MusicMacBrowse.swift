@@ -148,6 +148,14 @@ struct MusicCollectionTile: View {
 /// opens all of it as a grid. The shelves come from `MusicBrowseModel`, whatever catalog filled them.
 struct MusicBrowseShelves: View {
     let sections: [MusicBrowseSection]
+    #if !os(tvOS)
+    /// On the Music page a shelf can be hidden from its heading's menu (#6866); a source's own page lists them all. Not on
+    /// Apple TV, which has no Edit Layout to bring one back.
+    var hides = false
+    @StoredSetting(MusicBrowse.hiddenShelvesKey) private var hiddenShelves = ""
+    @State private var shuffled: [String: [MusicCollection]] = [:]
+    private var shown: [MusicBrowseSection] { hides ? MusicBrowse.shown(sections, hidden: hiddenShelves) : sections }
+    #endif
 
     var body: some View {
         #if os(tvOS)
@@ -164,15 +172,47 @@ struct MusicBrowseShelves: View {
         .padding(.horizontal, -MusicBrowseMetrics.inset)
         #else
         VStack(alignment: .leading, spacing: MusicBrowseMetrics.sectionSpacing) {
-            ForEach(sections) { section in
+            ForEach(shown) { section in
+                let items = shuffled[section.id] ?? section.collections
                 VStack(alignment: .leading, spacing: MusicBrowseMetrics.headerSpacing) {
-                    MusicSectionLink(title: section.title) { MusicCollectionsPage(title: section.title, collections: section.collections) }
-                    ScrollStrip(overlayArrows: true, arrowCenter: MusicBrowseMetrics.cover / 2) { tiles(section.collections) }
+                    MusicSectionLink(title: section.title) { MusicCollectionsPage(title: section.title, collections: items) }
+                        .contextMenu {
+                            if hides {
+                                Button { withAnimation(ContinuousMotion.rows) { hiddenShelves = MusicBrowse.hidingShelf(section, in: hiddenShelves) } } label: {
+                                    Label(L10n.text("Hide"), menuIcon: "eye.slash")
+                                }
+                                .accessibilityIdentifier("music.shelf.hide")
+                            }
+                        }
+                        // Before the chevron, which stays in line with the other shelves' chevrons.
+                        .overlay(alignment: .trailing) {
+                            if section.id == MusicBrowse.playlists && items.count > 1 { shuffleButton(section.id, items) }
+                        }
+                    ScrollStrip(overlayArrows: true, arrowCenter: MusicBrowseMetrics.cover / 2) { tiles(items) }
                 }
             }
         }
+        .onChange(of: sections) { shuffled.removeAll() }
         #endif
     }
+
+    #if !os(tvOS)
+    /// Puts the recommended playlists in another order (#5678).
+    private func shuffleButton(_ id: String, _ items: [MusicCollection]) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.25)) { shuffled[id] = items.shuffled() }
+        } label: {
+            Image(systemName: "shuffle").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                .frame(width: 32, height: 32).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.text("Shuffle"))
+        #if os(macOS)
+        .help(L10n.text("Shuffle"))
+        #endif
+        .padding(.trailing, 22)
+    }
+    #endif
 
     private func tiles(_ items: [MusicCollection]) -> some View {
         LazyHStack(alignment: .top, spacing: MusicBrowseMetrics.tileSpacing) {
@@ -284,6 +324,7 @@ private struct MusicSongCell: View {
             MusicArtistMenu(track: track)
             MusicAlbumMenu(track: track)
             MusicVideoMenuItem(track: track)
+            MusicSongFindMenuItems(track: track)
             Divider()
             MusicDownloadMenuItems(tracks: [track])
         }
@@ -322,9 +363,11 @@ private struct MusicPlayingBadge: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 5, style: .continuous).fill(.black.opacity(0.42))
-            Image(systemName: current ? "waveform" : "play.fill")
-                .font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
-                .symbolEffect(.variableColor.iterative, isActive: current)
+            if current {
+                PlayingWaveform(size: 13, weight: .bold, color: .white).fixedSize()
+            } else {
+                Image(systemName: "play.fill").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
+            }
         }
         .accessibilityHidden(true)
     }
@@ -335,8 +378,6 @@ private struct MusicPlayingBadge: View {
 struct MusicTrackMenu: View {
     @Environment(Store.self) private var store
     let tracks: [MusicTrack]
-    /// A saved song on a cached page offers to write its file out.
-    var export: (() -> Void)?
     var body: some View {
         Menu {
             if tracks.count == 1, let track = tracks.first {
@@ -350,12 +391,10 @@ struct MusicTrackMenu: View {
                 MusicArtistMenu(track: track)
                 MusicAlbumMenu(track: track)
                 MusicVideoMenuItem(track: track)
+                MusicSongFindMenuItems(track: track)
             }
             Divider()
             MusicDownloadMenuItems(tracks: tracks)
-            if let export {
-                Button(L10n.text("Export"), menuIcon: "square.and.arrow.up", action: export)
-            }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 26, height: 26).contentShape(.rect)
@@ -371,8 +410,6 @@ struct MusicTrackMenu: View {
 struct MusicSongTable: View {
     let tracks: [MusicTrack]
     var numbered = false
-    /// A saved song on a cached page offers to write its file out; nil in the rest of the app.
-    var export: ((MusicTrack) -> Void)?
     /// The page's edit mode (#2022, #4486): while it is on, a click picks a song.
     var picker: MusicSongPicker?
     let play: (Int) -> Void
@@ -395,9 +432,8 @@ struct MusicSongTable: View {
                 .overlay(alignment: .bottom) { Divider() }
             }
             ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
-                let exporter = export.map { exporter in { exporter(track) } }
                 MusicSongTableRow(index: index, track: track, numbered: numbered, artist: artist, album: album,
-                                  export: exporter, picker: picker) { play(index) }
+                                  picker: picker) { play(index) }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
@@ -411,8 +447,6 @@ private struct MusicSongTableRow: View {
     let numbered: Bool
     let artist: CGFloat
     let album: CGFloat
-    /// A saved song on a cached page offers to write its file out.
-    let export: (() -> Void)?
     let picker: MusicSongPicker?
     let action: () -> Void
     @State private var hovering = false
@@ -455,7 +489,7 @@ private struct MusicSongTableRow: View {
             // Liked songs keep a rose heart; the others show one on hover (#3182).
             MusicRowHeart(track: track, revealed: hovering && !picking).frame(width: 26).opacity(picking ? 0 : 1).disabled(picking)
             Text(track.duration.map(MusicTime.text) ?? "").monospacedDigit().foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
-            MusicTrackMenu(tracks: [track], export: export).opacity(picking ? 0 : 1).disabled(picking)
+            MusicTrackMenu(tracks: [track]).opacity(picking ? 0 : 1).disabled(picking)
         }
         .font(.system(size: 13))
         .padding(.horizontal, 10).padding(.vertical, numbered ? 9 : 6)

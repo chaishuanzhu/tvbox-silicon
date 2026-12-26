@@ -55,6 +55,7 @@ cat > "$OUT/RuntimeUnavailable.c" <<'C'
 char *TVAppleRuntimeRequest(const char *resources, const char *request) {
     return strdup("{\"error\":\"JAR runtime excluded from isolated player tests\"}");
 }
+void TVAppleRuntimeTrimIfStarted(const char *resources) {}
 char *TVPythonRequest(const char *resources, const char *request) {
     return strdup("{\"error\":\"Python runtime excluded from isolated player tests\"}");
 }
@@ -116,6 +117,7 @@ $WIDGET_DEPENDENCIES
       - path: ../../AppTests/DiscoverBackupTests.swift
       - path: ../../AppTests/HDRConversionTests.swift
       - path: ../../AppTests/MusicLyricsRenderingTests.swift
+      - path: ../../AppTests/TabBarMenuPreviewTests.swift
       - path: subtitles.mkv
         buildPhase: resources
       - path: reordered.mkv

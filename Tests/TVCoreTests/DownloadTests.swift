@@ -34,6 +34,25 @@ import Testing
     #expect(local.playlist.hasSuffix("parts/00002.ts\n#EXT-X-ENDLIST\n"))
 }
 
+@Test func downloadsLeaveOutTheAdsStreamingSkips() throws {
+    // #2320: Skip Ad Segments worked while streaming only, so a downloaded episode kept its ads.
+    let base = URL(string: "https://film.example/v/index.m3u8")!
+    func film(_ range: Range<Int>) -> String { range.map { "#EXTINF:10,\nseg\($0).ts\n" }.joined() }
+    func playlist(key: String = "") -> String {
+        "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + key + film(0..<20) + "#EXT-X-DISCONTINUITY\n#EXTINF:8,\nhttps://ads.example/a/1.ts\n#EXTINF:8,\nhttps://ads.example/a/2.ts\n"
+            + "#EXT-X-DISCONTINUITY\n" + film(20..<40) + "#EXT-X-ENDLIST\n"
+    }
+    let cleaned = try #require(HLS.withoutAds(playlist(), base: base))
+    let local = try HLS.localize(cleaned.text, base: base)
+    #expect(local.parts.count == 40 && local.parts.allSatisfy { $0.url.host() == "film.example" })
+    #expect(try HLS.localize(playlist(), base: base).parts.count == 42)
+    // With an IV of its own the film decrypts wherever its segments are; without one they stay where they were.
+    #expect(HLS.withoutAds(playlist(key: "#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\",IV=0x01\n"), base: base) != nil)
+    #expect(HLS.withoutAds(playlist(key: "#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n"), base: base) == nil)
+    // Nothing recognized: nothing changes.
+    #expect(HLS.withoutAds("#EXTM3U\n" + film(0..<40) + "#EXT-X-ENDLIST\n", base: base) == nil)
+}
+
 @Test func liveAndProtectedPlaylistsAreRefused() {
     let base = URL(string: "https://example.com/live.m3u8")!
     #expect(throws: TransferError.live) { try HLS.localize("#EXTM3U\n#EXTINF:6,\na.ts\n", base: base) }
@@ -269,6 +288,43 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(library.items.map(\.id) == [songs[1].id])
 }
 
+/// Copies of one recording go but for the largest; songs that only share a name stay (#8875).
+@MainActor @Test func removingDuplicateSongsKeepsDifferentSongsOfTheSameName() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "music-duplicates-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func song(_ id: String, _ title: String, _ artists: [String], _ duration: Double?, _ size: Int) throws -> MusicDownload {
+        var track = MusicTrack(platform: .qq, songID: id, title: title, artists: artists)
+        track.duration = duration
+        let item = MusicDownload(track: track, created: Date(), status: .completed, media: "audio.flac")
+        let folder = root.appending(path: item.id.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: size).write(to: folder.appending(path: "audio.flac"))
+        return item
+    }
+    let items = [
+        try song("copy1", "Hello", ["A", "B"], 200, 10), try song("copy2", "HELLO", ["B", "A"], 201, 10),
+        try song("intro1", "Intro", ["A"], 60, 10), try song("intro2", "Intro", ["A"], 95, 10),
+        try song("nobody1", "Track 1", [], 100, 10), try song("nobody2", "Track 1", [], 100, 10),
+        try song("unknown1", "Night", ["A"], nil, 10), try song("unknown2", "Night", ["A"], nil, 10),
+    ]
+    try JSONEncoder().encode(items).write(to: root.appending(path: "music-downloads.json"))
+    let library = MusicDownloadLibrary(root: root)
+    #expect(library.completed.count == items.count)
+    // The player stops a song the listener removed (#9913), not one of which another copy is kept.
+    nonisolated(unsafe) var removed: [String] = []
+    let observer = NotificationCenter.default.addObserver(forName: MusicDownloadLibrary.removedNotification, object: library, queue: nil) {
+        removed += $0.userInfo?[MusicDownloadLibrary.removedIDsKey] as? [String] ?? []
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    #expect(library.removeDuplicates() == 1)
+    let left = Set(library.items.map(\.id))
+    #expect(left.isSuperset(of: items.dropFirst(2).map(\.id)))
+    #expect(library.duplicateIDs.isEmpty)
+    #expect(removed.isEmpty)
+    library.remove([items[2].id])
+    #expect(removed == [items[2].id])
+}
+
 /// Songs past the channels' request budgets wait in the queue, and hold back the songs after them, rather than failing
 /// at once with every song after them: an album of 145 failed in half a minute (error group 57e0ec4f6e1a). A song that
 /// would wait too long fails as before.
@@ -335,9 +391,9 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(item("Movie", "").displayName == "Movie")
 }
 
-/// #960: a saved episode plays under the history entry it has online, so its progress and Continue Watching are the
-/// same either way; once its source leaves the subscription it has none.
-@Test func savedEpisodesShareTheirOnlineHistoryEntry() throws {
+/// #960/#7949: a saved episode plays under the history entry it has online, so its progress and Continue Watching are the
+/// same either way. Once its source leaves the subscription, it keeps a stable offline-only entry.
+@MainActor @Test func savedEpisodesShareTheirOnlineHistoryEntry() throws {
     let origin = try #require(URL(string: "https://example.org/tv.json"))
     let site = Site(key: "s", name: "S", type: 3, api: "csp_Test", raw: [:])
     let subscription = Subscription(origin: origin, importedAt: Date(), sites: [site], lives: [], raw: [:])
@@ -352,8 +408,38 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(saved.videoName == "Show" && saved.poster == poster && saved.sourceName == "S")
     let entry = PlaybackHistoryEntry(context: online, position: 600, duration: 1500, updatedAt: Date())
     #expect(entry.resumePosition(for: item.source.episode) == 600)
-    #expect(item.historyContext(in: Subscription(origin: origin, importedAt: Date(), sites: [], lives: [], raw: [:])) == nil)
-    #expect(item.historyContext(in: nil) == nil)
+    let offline = try #require(item.historyContext(in: Subscription(origin: origin, importedAt: Date(), sites: [], lives: [], raw: [:])))
+    #expect(offline.origin.scheme == "tvbox-offline")
+    #expect(offline.id == item.offlineHistoryContext.id)
+    #expect(offline.videoName == "Show")
+    #expect(item.historyContext(in: nil)?.id == item.offlineHistoryContext.id)
+    let channel = DownloadLibrary.shared.channel(for: item, context: offline, resumePosition: 600)
+    #expect(channel.url.scheme == DownloadLibrary.scheme)
+    #expect(channel.url.host() == "e2")
+    #expect(channel.historyContext?.id == offline.id)
+    #expect(channel.resumePosition == 600)
+}
+
+@MainActor @Test func cachedEpisodeCanBeFoundFromItsOnlineHistoryAfterItsSourceDisappears() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let origin = URL(string: "https://example.org/tv.json")!
+    let site = Site(key: "s", name: "S", type: 3, api: "csp_Test", raw: [:])
+    let episode = Episode(id: "2", name: "第 2 集", address: "https://example.com/2.mp4", flag: "line")
+    let item = DownloadItem(id: "e2", title: "Show", episode: episode.name, poster: nil, posterHeaders: [:],
+                            source: DownloadSource(site: site, videoID: "v", episode: episode), created: Date(),
+                            status: .completed, media: "media.mp4")
+    try FileManager.default.createDirectory(at: root.appending(path: "e2"), withIntermediateDirectories: true)
+    try Data().write(to: root.appending(path: "e2").appending(path: "media.mp4"))
+    try JSONEncoder().encode([item]).write(to: root.appending(path: "downloads.json"))
+    let library = DownloadLibrary(root: root)
+    let onlineContext = PlaybackHistoryContext(origin: origin, site: site, video: Video(id: "v", name: "Show"), episode: episode)
+    let cached = try #require(library.completedItem(for: onlineContext))
+    #expect(cached.id == item.id)
+    let channel = library.channel(for: cached, context: cached.offlineHistoryContext, resumePosition: 600)
+    #expect(channel.url.scheme == DownloadLibrary.scheme)
+    #expect(channel.url.host() == item.id)
+    #expect(channel.resumePosition == 600)
 }
 
 /// #4484: a cached show's Play goes on from the episode watched last, or the one after it once that is finished, as
@@ -431,7 +517,10 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     }
     library.recordPlayback(id: "e2", profile: "guest", position: 120, duration: 120)
     library.recordPlayback(id: "e2", profile: "main", position: 15, duration: 120)
+    var removedIDs: [String] = []
+    library.onRemove = { removed in removedIDs = removed.map(\.id) }
     library.remove(["e1", "e3"])
+    #expect(removedIDs == ["e1", "e3"])
     let restored = DownloadLibrary(root: root)
     #expect(restored.items.map(\.id) == ["e2"])
     let kept = try #require(restored.item(id: "e2"))
@@ -494,4 +583,64 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(library.isEmpty)
     #expect(library.completedItems.isEmpty)
     #expect(library.pendingItems.isEmpty)
+}
+
+/// Deleting only moves the folders on the main thread; the files, thousands for an HLS show, go after it, or at the next
+/// launch when the app was closed on them.
+@MainActor @Test func deletedDownloadsLeaveTheirFilesToTheBackground() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "yx-removed-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let site = Site(key: "s", name: "S", type: 1, api: "https://example.com/api", raw: [:])
+    let items = ["e1", "e2"].map { id in
+        DownloadItem(id: id, title: "Show", episode: id, poster: nil, posterHeaders: [:],
+                     source: DownloadSource(site: site, videoID: "show", episode: Episode(id: id, name: id, address: "https://example.com/\(id).m3u8", flag: "m3u8")),
+                     created: Date(), status: .completed, media: "index.m3u8")
+    }
+    let files = FileManager.default
+    for item in items {
+        try files.createDirectory(at: root.appending(path: item.id), withIntermediateDirectories: true)
+        for name in ["index.m3u8", "0.ts", "1.ts"] { try Data("x".utf8).write(to: root.appending(path: "\(item.id)/\(name)")) }
+    }
+    // What a launch before was closed on.
+    let leftover = root.appending(path: "Removed/old")
+    try files.createDirectory(at: leftover, withIntermediateDirectories: true)
+    try JSONEncoder().encode(items).write(to: root.appending(path: "downloads.json"))
+    let library = DownloadLibrary(root: root)
+    #expect(library.items.count == 2)
+    library.remove(["e1"])
+    #expect(library.items.map(\.id) == ["e2"])
+    #expect(!files.fileExists(atPath: root.appending(path: "e1").path))
+    func left() -> Int { (try? files.contentsOfDirectory(atPath: root.appending(path: "Removed").path).count) ?? 0 }
+    for _ in 0..<200 where left() > 0 { try await Task.sleep(for: .milliseconds(25)) }
+    #expect(left() == 0)
+    #expect(files.fileExists(atPath: root.appending(path: "e2/0.ts").path))
+}
+
+/// #6438: a new download takes the quality playback would pick; one that has begun keeps its own, whatever is picked since.
+@MainActor @Test func downloadsFollowThePickedQualityAndKeepIt() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "downloads-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let suite = "downloadQuality." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let site = Site(key: "s", name: "S", type: 3, api: "csp_Test", raw: [:])
+    let items = [DownloadItem.Kind?.none, .file].enumerated().map { index, kind in
+        let episode = Episode(id: "\(index)", name: "\(index)", address: "https://example.com/\(index).mp4", flag: "line")
+        return DownloadItem(id: "q\(index)", title: "Show", episode: episode.name, poster: nil, posterHeaders: [:],
+                            source: DownloadSource(site: site, videoID: "v", episode: episode), created: Date(), status: .paused, kind: kind)
+    }
+    try JSONEncoder().encode(items).write(to: root.appending(path: "downloads.json"))
+    let library = DownloadLibrary(root: root, defaults: defaults)
+    let plan = PlaybackPlan(choices: [PlaybackChoice(id: 0, name: "4K", address: "a"), PlaybackChoice(id: 1, name: "1080P", address: "b")],
+                            headers: [:], group: "", requiresWebDetection: false)
+    RememberedQuality.remember("1080P", for: "s", defaults: defaults)
+    #expect(library.quality(for: items[0], in: plan)?.name == "1080P")
+    RememberedQuality.remember("4K", for: "s", defaults: defaults)
+    #expect(library.quality(for: items[0], in: plan)?.name == "1080P")
+    // Begun before the choice was kept: the source's first, as it was then.
+    RememberedQuality.remember("1080P", for: "s", defaults: defaults)
+    #expect(library.quality(for: items[1], in: plan)?.name == "4K")
+    // Kept across launches.
+    #expect(DownloadLibrary(root: root, defaults: defaults).items.first { $0.id == "q0" }?.choice == "1080P")
 }

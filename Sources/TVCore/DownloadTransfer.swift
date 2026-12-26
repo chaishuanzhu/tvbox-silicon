@@ -51,6 +51,8 @@ struct TransferPlan: Codable, Sendable {
     /// The source's comment feed for this episode, so cached playback can show the same
     /// comments the stream had (#4819). Nil for a Bilibili feed, whose cid covers it.
     var danmakuFeed: String?
+    /// HLS: ad segments were left out (#2320), so a renewed link leaves them out as well and its parts still match.
+    var skipsAds: Bool?
     var expected: Int64? {
         guard kind != .hls else { return nil }
         let lengths = files.map(\.length)
@@ -70,6 +72,13 @@ enum TransferError: LocalizedError, Equatable {
         default: false
         }
     }
+    /// Answers a server also gives to one connection too many.
+    var refusesConnection: Bool {
+        switch self {
+        case .expired, .http(429), .http(503): true
+        default: false
+        }
+    }
     var errorDescription: String? {
         switch self {
         case .expired(let status): L10n.text("The video link stopped working (HTTP %lld) and could not be renewed. Try again later.", status)
@@ -79,6 +88,8 @@ enum TransferError: LocalizedError, Equatable {
         case .notMedia: L10n.text("This link didn't return a video.")
         case .rangeLost: L10n.text("The server stopped allowing caching to resume. Retry to start again.")
         case .incomplete: L10n.text("The server closed the connection early.")
+        case .noSpace(let needed, let available) where needed <= 0:
+            L10n.text("Not enough storage: %@ is free.", Self.size(available))
         case .noSpace(let needed, let available):
             L10n.text("Not enough storage: this needs %@ more, and %@ is free.", Self.size(needed), Self.size(available))
         }
@@ -96,13 +107,17 @@ enum TransferNote: Sendable {
 /// marked in `plan.json`), so cancelling at any point loses at most the pieces in flight.
 struct Transfer: Sendable {
     static let chunk: Int64 = 4 << 20
-    /// Connections per download. Parallel ranges get past per-connection throttling on CDNs.
+    /// Connections per download. Parallel ranges get past per-connection throttling on CDNs. A long file may grow past
+    /// them (`DownloadConnections`).
     static let connections = 4
     let folder: URL
     let meter: DownloadMeter
     let session: URLSession
     let resolve: @Sendable () async throws -> Channel
     let note: @Sendable (TransferNote) async -> Void
+    var growth = DownloadConnections.Growth()
+    /// The clear copies encrypted episodes are read from.
+    var copies = CENCFiles.shared
 
     private var planFile: URL { folder.appending(path: "plan.json") }
 
@@ -115,7 +130,9 @@ struct Transfer: Sendable {
         DownloadStream.began(live, in: folder)
         defer { DownloadStream.ended(live, in: folder) }
         var plan: TransferPlan
-        if let data = try? Data(contentsOf: planFile), let saved = try? JSONDecoder().decode(TransferPlan.self, from: data) { plan = saved }
+        if let data = try? Data(contentsOf: planFile), let saved = try? JSONDecoder().decode(TransferPlan.self, from: data) {
+            plan = try await current(saved)
+        }
         else { plan = try await prepare(try await resolve()); try save(plan) }
         var renewals = 0
         while finishedFile(plan) == nil {
@@ -143,13 +160,33 @@ struct Transfer: Sendable {
             }
         }
         await note(.finishing)
-        return try await finish(plan)
+        let media = try await finish(plan)
+        plan.files.flatMap(\.urls).forEach(copies.discard)
+        return media
+    }
+
+    /// A saved plan whose clear copy is read at another address now, or is gone and made again.
+    private func current(_ saved: TransferPlan) async throws -> TransferPlan {
+        guard finishedFile(saved) == nil, let index = saved.files.firstIndex(where: { $0.urls.contains(where: copies.isCopy) }),
+              let url = saved.files[index].urls.first(where: copies.isCopy) else { return saved }
+        var plan = saved
+        if let address = await copies.address(for: url) { plan.files[index].urls = [address] } else { plan = try await renew(saved) }
+        try save(plan)
+        return plan
+    }
+
+    /// Deletes the clear copy a removed download in `folder` was reading.
+    static func discardCopies(of folder: URL, in copies: CENCFiles = .shared) {
+        guard let data = try? Data(contentsOf: folder.appending(path: "plan.json")),
+              let plan = try? JSONDecoder().decode(TransferPlan.self, from: data) else { return }
+        plan.files.flatMap(\.urls).forEach(copies.discard)
     }
 
     // MARK: Planning
 
     /// Works out what the resolved address is: DASH, an HLS playlist, or a plain file.
-    func prepare(_ channel: Channel) async throws -> TransferPlan {
+    /// `skipsAds`: leaves out the ad segments of an HLS playlist, as Skip Ad Segments does while streaming.
+    func prepare(_ channel: Channel, skipsAds: Bool = AdSkip.enabled) async throws -> TransferPlan {
         if let dash = DashStreams.files(for: channel.url) {
             var plan = try await prepare(dash)
             plan.danmakuFeed = DanmakuSource.feed(for: channel.url)
@@ -165,7 +202,7 @@ struct Transfer: Sendable {
             if Self.total(response).map({ $0 > Int64(head.count) }) ?? (head.count >= 65_536) {
                 text = String(decoding: try await get([channel.url], headers: headers, counts: false).0, as: UTF8.self)
             }
-            var plan = try await prepareHLS(text, base: base, headers: headers)
+            var plan = try await prepareHLS(text, base: base, headers: headers, skipsAds: skipsAds)
             plan.danmakuFeed = DanmakuSource.feed(for: channel.url)
             return plan
         }
@@ -193,7 +230,7 @@ struct Transfer: Sendable {
                             streamInfo: dash.streamInfo, label: dash.label, cid: dash.cid, duration: dash.duration)
     }
 
-    private func prepareHLS(_ playlist: String, base: URL, headers: [String: String]) async throws -> TransferPlan {
+    private func prepareHLS(_ playlist: String, base: URL, headers: [String: String], skipsAds: Bool) async throws -> TransferPlan {
         var text = playlist, base = base, label: String?
         // A master playlist: take the best variant (by bandwidth), which may itself be a master.
         for _ in 0..<3 {
@@ -203,8 +240,16 @@ struct Transfer: Sendable {
             guard Self.isPlaylist(data) else { throw TransferError.notMedia }
             text = String(decoding: data, as: UTF8.self); base = response.url ?? best.url
         }
+        var cut: Bool?
+        if skipsAds, let cleaned = HLS.withoutAds(text, base: base) {
+            Diagnostics.shared.record(.info, "download", "ads left out runs=\(cleaned.runs) seconds=\(Int(cleaned.seconds)) host=\(cleaned.host)")
+            text = cleaned.text
+            cut = true
+        }
         let local = try HLS.localize(text, base: base)
-        return TransferPlan(kind: .hls, headers: headers, parts: local.parts, playlist: local.playlist, label: label)
+        var plan = TransferPlan(kind: .hls, headers: headers, parts: local.parts, playlist: local.playlist, label: label)
+        plan.skipsAds = cut
+        return plan
     }
 
     /// Resolves the episode again after its links expired and carries the progress over when the
@@ -213,7 +258,12 @@ struct Transfer: Sendable {
         let channel = try await resolve()
         var plan: TransferPlan
         if old.kind == .dash, let dash = DashStreams.files(for: channel.url, quality: old.quality) { plan = try await prepare(dash) }
-        else { plan = try await prepare(channel) }
+        else {
+            // As the download started, whatever the switch says now: other segments would start it over.
+            plan = try await prepare(channel, skipsAds: old.kind == .hls ? old.skipsAds == true : AdSkip.enabled)
+        }
+        // An encrypted episode came as a new clear copy.
+        old.files.flatMap(\.urls).filter { url in !plan.files.contains { $0.urls.contains(url) } }.forEach(copies.discard)
         // A link renewed after the feed left the registry keeps the one the download started with (#4819).
         if plan.danmakuFeed == nil { plan.danmakuFeed = old.danmakuFeed }
         if plan.kind == old.kind {
@@ -332,28 +382,48 @@ struct Transfer: Sendable {
         let queue = WorkQueue(pending)
         live?.fetching(box, writer: writer, chunks: queue)
         defer { live?.stopped() }
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<min(Self.connections, pending.count) {
-                group.addTask {
-                    while let chunk = queue.next() {
-                        try Task.checkCancellation()
-                        let range = file.range(chunk)
-                        try await DownloadStream.exclusive(target.path + "#\(chunk)") {
-                            // The player, playing this download, asked for the chunk first and it is in the file.
-                            if box.plan.files[index].done.contains(chunk) {
-                                meter.add(Int64(range.count))
-                            } else {
-                                let (data, _) = try await get(box.plan.files[index].urls, headers: headers, range: range)
-                                guard data.count == range.count else { meter.add(-Int64(data.count)); throw TransferError.incomplete }
-                                try writer.write(data, at: UInt64(range.lowerBound))
-                                box.mark(index, chunk: chunk)
-                            }
-                            meter.finishedPart()
-                        }
+        // A plugin's own server downloads each request with its own threads: it isn't asked for more at once.
+        let grows = length >= growth.length && !file.urls.contains { ["127.0.0.1", "localhost"].contains($0.host() ?? "") }
+        var connections = DownloadConnections(base: Self.connections, most: grows ? CloudDevice.maxConnections : Self.connections,
+                                              every: growth.every, received: meter.received)
+        try await withThrowingTaskGroup(of: (chunk: Int, refusal: TransferError?).self) { group in
+            var running = 0
+            while true {
+                try Task.checkCancellation()
+                while running < connections.allowed, let chunk = queue.next() {
+                    running += 1
+                    group.addTask {
+                        do { try await fetch(chunk: chunk, of: index, box: box, headers: headers, target: target, writer: writer) }
+                        catch let error as TransferError where error.refusesConnection { return (chunk, error) }
+                        return (chunk, nil)
                     }
                 }
+                guard running > 0, let result = try await group.next() else { break }
+                running -= 1
+                if let refusal = result.refusal {
+                    guard connections.refused() else { throw refusal }
+                    queue.putBack(result.chunk)
+                    Diagnostics.shared.record(.info, "download", "chunk refused; connections=\(connections.allowed)")
+                } else {
+                    connections.arrived(received: meter.received)
+                }
             }
-            try await group.waitForAll()
+        }
+    }
+
+    private func fetch(chunk: Int, of index: Int, box: PlanBox, headers: [String: String], target: URL, writer: FileWriter) async throws {
+        let range = box.plan.files[index].range(chunk)
+        try await DownloadStream.exclusive(target.path + "#\(chunk)") {
+            // The player, playing this download, asked for the chunk first and it is in the file.
+            if box.plan.files[index].done.contains(chunk) {
+                meter.add(Int64(range.count))
+            } else {
+                let (data, _) = try await get(box.plan.files[index].urls, headers: headers, range: range)
+                guard data.count == range.count else { meter.add(-Int64(data.count)); throw TransferError.incomplete }
+                try writer.write(data, at: UInt64(range.lowerBound))
+                box.mark(index, chunk: chunk)
+            }
+            meter.finishedPart()
         }
     }
 
@@ -499,7 +569,9 @@ struct Transfer: Sendable {
         do { return try body() } catch {
             let error = error as NSError
             if (error.domain == NSCocoaErrorDomain && error.code == NSFileWriteOutOfSpaceError) || (error.domain == NSPOSIXErrorDomain && error.code == Int(ENOSPC)) {
-                throw TransferError.noSpace(needed: 0, available: DownloadLibrary.availableCapacity(at: URL.temporaryDirectory) ?? 0)
+                // What can be written now: the other count adds what the system could clear, 23 GB on a disk that is full.
+                let free = try? URL.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+                throw TransferError.noSpace(needed: 0, available: Int64(free ?? 0))
             }
             throw error
         }
@@ -525,6 +597,16 @@ enum HLS {
             }
         }
         return result
+    }
+
+    /// The playlist without the ad runs `AdSkip` clearly recognizes; nil when there are none. A film encrypted without
+    /// an IV of its own is left whole: its segments are then decrypted by their place in the playlist, which a cut
+    /// moves, and a download keeps the damage.
+    static func withoutAds(_ text: String, base: URL) -> AdSkip.Result? {
+        let keys = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.hasPrefix("#EXT-X-KEY:") }
+            .map { attributes(String($0.dropFirst("#EXT-X-KEY:".count))) }
+        guard keys.allSatisfy({ $0["METHOD"] == "NONE" || $0["IV"] != nil }) else { return nil }
+        return AdSkip.clean(text, origin: base)
     }
 
     /// The playlist with every key, initialization section and segment pointed at a file under `parts/`,
@@ -665,6 +747,8 @@ final class WorkQueue<Item: Sendable>: @unchecked Sendable {
             return items[position]
         }
     }
+    /// `item`, taken before, comes next again.
+    func putBack(_ item: Item) { lock.withLock { items.insert(item, at: position) } }
     /// Goes on from the item left whose `value` is the lowest at or past `key`; the ones before it wait behind the
     /// rest. A download being played carries on from where the player is (#1264).
     func advance<Key: Comparable>(to key: Key, by value: (Item) -> Key) {

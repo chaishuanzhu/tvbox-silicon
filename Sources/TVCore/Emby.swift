@@ -30,7 +30,9 @@ public actor Emby {
 
     /// The Emby or Jellyfin server at `url`, or nil when nothing there answers like one. The address
     /// may be the one the web app opens at (`http://nas:8096/web/index.html#!/home`), or have the
-    /// path a reverse proxy serves the server under (`https://host/emby`).
+    /// path a reverse proxy serves the server under (`https://host/emby`). 极影视 on ZSpace NAS
+    /// exposes the same API on port 8021; its compatible service has been seen with both a root API
+    /// and an `/emby` prefix, so probe both forms before rejecting the address.
     public static func probe(_ url: URL, session: URLSession = .shared) async -> AListServer? {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false), let host = url.host(),
               ["http", "https"].contains(parts.scheme?.lowercased() ?? "") else { return nil }
@@ -38,14 +40,24 @@ public actor Emby {
         if let web = segments.firstIndex(where: { $0.lowercased() == "web" }) { segments.removeSubrange(web...) }
         parts.path = segments.map { "/" + $0 }.joined()
         parts.query = nil; parts.fragment = nil; parts.user = nil; parts.password = nil
-        guard let base = parts.string, let endpoint = URL(string: base + "/System/Info/Public") else { return nil }
-        var request = URLRequest(url: endpoint, timeoutInterval: 8)
-        request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await session.data(for: request),
-              let info = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              info["Id"] is String, info["Version"] is String else { return nil }
-        let name = (info["ServerName"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
-        return AListServer(name: name.isEmpty ? host : name, address: base, kind: .emby)
+        guard let base = parts.string else { return nil }
+        let prefixes = parts.path.isEmpty ? ["", "/emby"] : [""]
+        for prefix in prefixes {
+            let serviceBase = base + prefix
+            for path in ["/System/Info/Public", "/System/Info"] {
+                guard let endpoint = URL(string: serviceBase + path) else { continue }
+                var request = URLRequest(url: endpoint, timeoutInterval: 8)
+                request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
+                // An address that doesn't answer at all won't on the next path either: the other kinds of server are tried
+                // after this one, and waited for each path's timeout in turn.
+                guard let (data, _) = try? await session.data(for: request) else { return nil }
+                guard let info = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      info["Id"] is String, info["Version"] is String else { continue }
+                let name = (info["ServerName"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+                return AListServer(name: name.isEmpty ? host : name, address: serviceBase, kind: .emby)
+            }
+        }
+        return nil
     }
 
     /// Checks a server before it is saved: the account signs in, even one turned away a moment ago, and its
@@ -76,11 +88,57 @@ public actor Emby {
 
     /// A folder's items, from `start` and at most `limit` of them when given, and how many it has in all.
     private func items(_ server: AListServer, id: String, start: Int? = nil, limit: Int? = nil) async throws -> (files: [CloudFile], total: Int) {
+        let found = try await rawItems(server, id: id, start: start, limit: limit)
+        return (found.items.flatMap { Self.files($0, server: server) }, found.total)
+    }
+
+    /// A folder for its page as a title: its files, each once, and a line for each version its episodes are kept in (#9643).
+    func folder(_ server: AListServer, id: String) async throws -> (files: [CloudFile], versions: [(label: String, files: [CloudFile])]) {
+        if id == "/" { return (try await views(server), []) }
+        return Self.folder(try await rawItems(server, id: id, versions: true).items, server: server)
+    }
+
+    /// The files as `folder` gives them: every item once, playing the version the server lists first, then for each version
+    /// (4K HDR, 4K, 1080P) the same episodes in it. An episode without that version keeps its first, so the next episode
+    /// is always the next one, whichever line plays.
+    static func folder(_ items: [[String: Any]], server: AListServer) -> (files: [CloudFile], versions: [(label: String, files: [CloudFile])]) {
+        let episodes = items.compactMap { item in file(item, server: server).map { (file: $0, versions: $0.isFolder ? [] : versions(item, of: $0)) } }
+        var labels: [String] = []
+        for label in episodes.flatMap({ $0.versions.map(\.label) }) where !labels.contains(label) { labels.append(label) }
+        let media = episodes.filter { !$0.file.isFolder }
+        return (episodes.map(\.file), labels.map { label in
+            (label, media.map { episode in episode.versions.first { $0.label == label }?.file ?? episode.file })
+        })
+    }
+
+    /// An item's versions under the item's own name, each with its picture's size; the second of a size is "4K (2)". Release
+    /// names differ from one episode to the next, so they can't name a line. Empty for an item with one version.
+    private static func versions(_ item: [String: Any], of file: CloudFile) -> [(label: String, file: CloudFile)] {
+        let sources = (item["MediaSources"] as? [[String: Any]] ?? []).filter { $0["Id"] is String }
+        guard sources.count > 1 else { return [] }
+        var seen: [String: Int] = [:]
+        return sources.map { source in
+            let picture = picture(source) ?? L10n.text("Other"), count = (seen[picture] ?? 0) + 1
+            seen[picture] = count
+            let base = (file.name as NSString).pathExtension.isEmpty ? file.name : (file.name as NSString).deletingPathExtension
+            let type = type(path: source["Path"] as? String, container: source["Container"] as? String) ?? (file.name as NSString).pathExtension
+            return (count == 1 ? picture : picture + " (\(count))",
+                    CloudFile(id: versionID(file.id, source: source["Id"] as? String ?? ""), name: type.isEmpty ? base : base + "." + type,
+                              isFolder: false, size: stored(source) ? (source["Size"] as? NSNumber)?.int64Value ?? 0 : 0,
+                              artwork: file.artwork, title: file.title, watched: file.watched))
+        }
+    }
+
+    private func rawItems(_ server: AListServer, id: String, start: Int? = nil, limit: Int? = nil,
+                          versions: Bool = false) async throws -> (items: [[String: Any]], total: Int) {
         if libraries[server.id] == nil { _ = try? await views(server) }
         // Emby names an item's container only when asked; Jellyfin ignores the field and always does. A folder's
         // media sources too, so an episode kept in several versions lists each (#3930); not a whole library's, where
         // they would make a page of fifty titles many times larger (a film's versions list on its page, `versions`).
         var query = ["ParentId": id, "Fields": "Path,Container,MediaSources", "SortBy": "SortName"]
+        // In a list Emby gives only an item's first media source unless its other versions are asked for by name (#9643);
+        // Jellyfin always gives them all.
+        if versions { query["Fields"] = "Path,Container,MediaSources,AlternateMediaSources" }
         if let types = libraries[server.id]?[id] {
             query["Fields"] = "Path,Container"
             query["Recursive"] = "true"; query["IncludeItemTypes"] = types
@@ -90,8 +148,8 @@ public actor Emby {
         }
         if let start, let limit { query["StartIndex"] = String(start); query["Limit"] = String(limit) }
         let answer = try await call(server, query: query) { "/Users/\($0)/Items" } as? [String: Any]
-        let files = (answer?["Items"] as? [[String: Any]] ?? []).flatMap { Self.files($0, server: server) }
-        return (files, (answer?["TotalRecordCount"] as? NSNumber)?.intValue ?? files.count)
+        let items = answer?["Items"] as? [[String: Any]] ?? []
+        return (items, (answer?["TotalRecordCount"] as? NSNumber)?.intValue ?? items.count)
     }
 
     /// The user's libraries, remembering which list their films or series as a whole.
@@ -207,19 +265,23 @@ public actor Emby {
     /// gives it. Two that would read the same add the server's name, then their place in the list.
     static func versionLabels(_ sources: [[String: Any]]) -> [String] {
         let named = sources.map { ($0["Name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-        let labels = sources.enumerated().map { index, source -> String in
-            let video = (source["MediaStreams"] as? [[String: Any]])?.first { $0["Type"] as? String == "Video" }
-            let size = PlaybackInfo.sizeName(width: (video?["Width"] as? NSNumber)?.intValue ?? 0, height: (video?["Height"] as? NSNumber)?.intValue ?? 0)
-            let range = (video?["VideoRange"] as? String)?.uppercased()
-            let hdr = range.map { $0 != "SDR" && !$0.isEmpty } ?? false
-            if let size { return hdr ? size + " HDR" : size }
-            return named[index].isEmpty ? String(index + 1) : named[index]
+        let labels = sources.enumerated().map { index, source in
+            picture(source) ?? (named[index].isEmpty ? String(index + 1) : named[index])
         }
         return labels.enumerated().map { index, label in
             guard labels.filter({ $0 == label }).count > 1 else { return label }
             let name = named[index]
             return !name.isEmpty && name != label ? label + " " + name : label + " (\(index + 1))"
         }
+    }
+
+    /// A media source's picture: its size (4K, 1080P), with HDR when it is. Nil when the server doesn't say.
+    private static func picture(_ source: [String: Any]) -> String? {
+        let video = (source["MediaStreams"] as? [[String: Any]])?.first { $0["Type"] as? String == "Video" }
+        guard let size = PlaybackInfo.sizeName(width: (video?["Width"] as? NSNumber)?.intValue ?? 0,
+                                               height: (video?["Height"] as? NSNumber)?.intValue ?? 0) else { return nil }
+        let range = (video?["VideoRange"] as? String)?.uppercased() ?? ""
+        return range.isEmpty || range == "SDR" ? size : size + " HDR"
     }
 
     /// A version's file id: the item's, then its media source's.
@@ -345,7 +407,7 @@ public actor Emby {
         Self.headers(server, token: signIn.token).forEach { request.setValue($1, forHTTPHeaderField: $0) }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        let (_, response) = try await session.data(for: request)
+        let (_, response) = try await ServerAddresses.data(for: request, of: server, session: session)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401, retry {
             signIns[server.id] = nil
@@ -404,7 +466,7 @@ public actor Emby {
         guard var address = URLComponents(string: server.address + (audio ? "/Audio/" : "/Videos/") + id + "/stream") else { throw TVError.invalidURL }
         address.queryItems = [URLQueryItem(name: "static", value: "true")]
         if let source = media?["Id"] as? String { address.queryItems?.append(URLQueryItem(name: "MediaSourceId", value: source)) }
-        guard let url = address.url, let signIn = signIns[server.id] else { throw TVError.invalidURL }
+        guard let url = address.url.map({ ServerAddresses.live($0, server) }), let signIn = signIns[server.id] else { throw TVError.invalidURL }
         let headers = Self.headers(server, token: signIn.token)
         var length = (media?["Size"] as? NSNumber)?.intValue ?? 0
         // A `.strm`'s size is the .strm's own: the server relays the address it names, which says its size.
@@ -435,7 +497,7 @@ public actor Emby {
         var request = URLRequest(url: url)
         Self.headers(server, token: signIn.token).forEach { request.setValue($1, forHTTPHeaderField: $0) }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await ServerAddresses.data(for: request, of: server, session: session)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401, retry {
             signIns[server.id] = nil
@@ -474,7 +536,7 @@ public actor Emby {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         Self.headers(server, token: nil).forEach { request.setValue($1, forHTTPHeaderField: $0) }
         request.httpBody = try JSONSerialization.data(withJSONObject: ["Username": server.username, "Pw": server.password])
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await ServerAddresses.data(for: request, of: server, session: session)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let answer = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (200..<300).contains(status), let token = answer?["AccessToken"] as? String, !token.isEmpty,

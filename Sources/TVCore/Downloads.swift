@@ -5,6 +5,7 @@ import Observation
 public struct DownloadSource: Codable, Hashable, Sendable {
     public let siteKey: String
     public let siteName: String
+    public let sourceKey: String?
     public let videoID: String
     public let episodeID: String
     public let episodeName: String
@@ -12,7 +13,7 @@ public struct DownloadSource: Codable, Hashable, Sendable {
     public let flag: String
     public let detailID: String?
     public init(site: Site, videoID: String, episode: Episode) {
-        siteKey = site.key; siteName = site.name; self.videoID = videoID
+        siteKey = site.key; siteName = site.name; sourceKey = site.sourceKey; self.videoID = videoID
         episodeID = episode.id; episodeName = episode.name; address = episode.address; flag = episode.flag; detailID = episode.videoID
     }
     public var episode: Episode { Episode(id: episodeID, name: episodeName, address: address, flag: flag, videoID: detailID) }
@@ -22,15 +23,42 @@ public struct DownloadSource: Codable, Hashable, Sendable {
 
 extension DownloadItem {
     /// The history entry the episode has when it streams from its source, so playing the saved copy records the
-    /// same progress and the same Continue Watching (#960). Nil once the source is no longer in the subscription.
+    /// same progress and the same Continue Watching (#960). If the source left the subscription, an offline-only
+    /// context keeps the cached episode resumable without asking it to seek online.
     public func historyContext(in subscription: Subscription?) -> PlaybackHistoryContext? {
-        guard let subscription, let site = subscription.sites.first(where: { $0.key == source.siteKey }) else { return nil }
-        var context = PlaybackHistoryContext(origin: site.origin(or: subscription.origin), sourceKey: site.sourceKey, sourceName: site.name,
-                                             videoID: source.videoID, videoName: title, poster: poster,
-                                             episodeID: source.episodeID, episodeName: source.episodeName, episodeFlag: source.flag)
+        if let subscription, let site = subscription.sites.first(where: { $0.key == source.siteKey }) {
+            var context = PlaybackHistoryContext(origin: site.origin(or: subscription.origin), sourceKey: site.sourceKey, sourceName: site.name,
+                                                 videoID: source.videoID, videoName: title, poster: poster,
+                                                 episodeID: source.episodeID, episodeName: source.episodeName, episodeFlag: source.flag)
+            context.posterHeaders = posterHeaders.isEmpty ? nil : posterHeaders
+            context.officialPage = OfficialVideoPage.validated(source.address)
+            return context
+        }
+        return offlineHistoryContext
+    }
+
+    /// A stable, local-only history identity for a download whose source no longer exists.
+    public var offlineHistoryContext: PlaybackHistoryContext {
+        // ASCII letters and digits only, in the path: a key with ":" or brackets made a host URL(string:) refuses, and the
+        // force unwrap stopped the app.
+        let encoded = source.siteKey.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")) ?? ""
+        let origin = URL(string: "tvbox-offline://download/" + encoded) ?? URL(string: "tvbox-offline://download")!
+        var context = PlaybackHistoryContext(origin: origin, sourceKey: source.sourceKey ?? source.siteKey,
+                                             sourceName: source.siteName, videoID: source.videoID, videoName: title,
+                                             poster: poster, episodeID: source.episodeID,
+                                             episodeName: source.episodeName, episodeFlag: source.flag)
         context.posterHeaders = posterHeaders.isEmpty ? nil : posterHeaders
-        context.officialPage = OfficialVideoPage.validated(source.address)
+        context.officialPage = nil
         return context
+    }
+
+    /// Whether this cached file is the exact source episode named by a history entry, even if its source is no longer
+    /// in the subscription and the entry therefore cannot be resolved through a current `Site`.
+    public func matchesHistory(_ context: PlaybackHistoryContext) -> Bool {
+        (source.sourceKey ?? source.siteKey) == context.sourceKey
+            && source.videoID == context.videoID
+            && source.episodeID == context.episodeID
+            && source.flag == context.episodeFlag
     }
 }
 
@@ -87,6 +115,9 @@ public struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
     public internal(set) var duration: Double?
     /// Whether it can play before it is whole (`TransferPlan.streams`); nil until its link has been looked at.
     public internal(set) var streams: Bool?
+    /// The source's own name for the quality it began with (#6438), asked for again when its link is renewed: another
+    /// quality is another file, and the download would start over.
+    public internal(set) var choice: String?
 
     /// Shared download files can be watched by different local profiles. Older indexes have no checkpoints.
     public internal(set) var watchProgress: [String: DownloadWatchProgress]?
@@ -201,6 +232,8 @@ public struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
     }
     /// Resolves an episode to its current media address; set by the app, which knows the sources.
     @ObservationIgnored public var resolver: (@MainActor @Sendable (DownloadItem) async throws -> Channel)?
+    /// Called after download rows are deleted, so cached-only history can be cleaned too.
+    @ObservationIgnored public var onRemove: (@MainActor ([DownloadItem]) -> Void)?
     /// Called each time a download starts running. The iOS app uses it to keep downloads going in the background.
     @ObservationIgnored public var onStart: (@MainActor () -> Void)?
     /// While it is on, watching a download leaves its resume position as it was (#3021).
@@ -236,7 +269,7 @@ public struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
     private static func makeSession(wifiOnly: Bool) -> URLSession {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 30
-        configuration.httpMaximumConnectionsPerHost = 8
+        configuration.httpMaximumConnectionsPerHost = max(8, CloudDevice.maxConnections + 2)
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
         // With waitsForConnectivity, a cellular ban holds the transfer until Wi-Fi appears instead of
@@ -262,6 +295,7 @@ public struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
         var folder = root; try? folder.setResourceValues(values)
         #endif
         load()
+        deleteLeftovers()
         // Downloads that were running when the app quit wait for the app to set `resolver`.
         Task { @MainActor in self.schedule() }
     }
@@ -305,6 +339,9 @@ public struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
         guard let index = indexByID[id], current.indices.contains(index) else { return nil }
         return current[index]
     }
+    public func completedItem(for context: PlaybackHistoryContext) -> DownloadItem? {
+        items.first { $0.status == .completed && $0.matchesHistory(context) }
+    }
 
     public func recordPlayback(id: String, profile: String, position: Double, duration: Double, now: Date = Date()) {
         guard incognito.remembers, position.isFinite, position >= 1, duration.isFinite, duration >= 0,
@@ -340,13 +377,49 @@ public struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
     }
 
     public func remove(_ ids: [String]) {
+        let removed = items.filter { ids.contains($0.id) }
+        var leaving: [URL] = []
         for id in ids {
             stop(id)
-            try? FileManager.default.removeItem(at: folder(id))
+            if let folder = setAside(folder(id)) { leaving.append(folder) }
         }
         items.removeAll { ids.contains($0.id) }
+        if !removed.isEmpty { onRemove?(removed) }
         save(); schedule()
-        Task { await measure() }
+        let deleting = Self.delete(leaving)
+        Task { await deleting?.value; await measure() }
+    }
+
+    /// Moves a download's folder out of the way at once, for `delete` to empty off the main thread: an HLS episode is
+    /// thousands of small files, and deleting a few shows' held the screen until iOS ended the app.
+    private func setAside(_ folder: URL) -> URL? {
+        let files = FileManager.default
+        guard files.fileExists(atPath: folder.path) else { return nil }
+        let target = leftovers.appending(path: UUID().uuidString)
+        do {
+            try files.createDirectory(at: leftovers, withIntermediateDirectories: true)
+            try files.moveItem(at: folder, to: target)
+            return target
+        } catch {
+            try? files.removeItem(at: folder)
+            return nil
+        }
+    }
+    /// Deleted downloads whose files are still going. What the app was closed on goes at the next launch.
+    private var leftovers: URL { root.appending(path: "Removed") }
+    private func deleteLeftovers() {
+        if root == Self.defaultRoot { Task.detached(priority: .utility) { await CENCFiles.shared.clearEarlier() } }
+        Self.delete((try? FileManager.default.contentsOfDirectory(at: leftovers, includingPropertiesForKeys: nil)) ?? [])
+    }
+    @discardableResult
+    private nonisolated static func delete(_ folders: [URL]) -> Task<Void, Never>? {
+        guard !folders.isEmpty else { return nil }
+        return Task.detached(priority: .utility) {
+            for folder in folders {
+                Transfer.discardCopies(of: folder)
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
     }
 
     public func pauseAll() {
@@ -436,6 +509,18 @@ public struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
         }
         running[id] = (run, task, meter)
         onStart?()
+    }
+
+    /// The quality to fetch `item` in: what it began with, the source's first for one begun before this was kept, and
+    /// for a new one what playback would pick without asking (#6438), or the source's first when it would ask.
+    public func quality(for item: DownloadItem, in plan: PlaybackPlan) -> PlaybackChoice? {
+        let item = self.item(id: item.id) ?? item
+        if item.choice != nil || item.kind != nil {
+            return plan.choices.first { $0.name == item.choice } ?? plan.choices.first
+        }
+        let picked = RememberedQuality.automaticChoice(in: plan, for: item.source.siteKey, defaults: defaults) ?? plan.choices.first
+        update(item.id) { $0.choice = picked?.name }; save()
+        return picked
     }
 
     private func resolve(_ id: String) async throws -> Channel {

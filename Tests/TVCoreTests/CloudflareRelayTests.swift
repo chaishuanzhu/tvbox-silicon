@@ -119,6 +119,34 @@ import Testing
         #expect(MangaHTTP.isChallenge(check, Data()))
         let page = HTTPURLResponse(url: request.url, statusCode: 200, httpVersion: nil, headerFields: [:])!
         #expect(!MangaHTTP.isChallenge(page, Data("ok".utf8)))
+        // A page that loaded under a path holding "challenge" is not the check either, whatever
+        // header rides along: the relay's statuses (403/429/503) gate the comic side too, so a
+        // loaded page never sends the viewer through a check that forgets the earned clearance.
+        let loaded = HTTPURLResponse(url: URL(string: "https://www.comicbox.xyz/challenge/1")!, statusCode: 200,
+                                     httpVersion: nil, headerFields: ["cf-mitigated": "challenge"])!
+        #expect(!MangaHTTP.isChallenge(loaded, Data("ok".utf8)))
+        let redirected = HTTPURLResponse(url: URL(string: "https://www.comicbox.xyz/cdn-cgi/challenge-platform/x")!,
+                                         statusCode: 503, httpVersion: nil, headerFields: [:])!
+        #expect(MangaHTTP.isChallenge(redirected, Data()))
+        let opened = HTTPURLResponse(url: redirected.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!
+        #expect(MangaHTTP.isChallenge(opened, Data()))
+    }
+
+    /// A global search's check stays out of sight (#8126), and its failure doesn't refuse the site: opening the
+    /// source by hand afterwards asks again, in sight. That check failing does refuse it, as before.
+    @Test func aSearchCheckStaysOutOfSightAndDoesNotRefuseTheSite() async {
+        let solver = RefusingSolver()
+        CloudflareRelay.install(solver)
+        defer { CloudflareRelay.install(nil) }
+        let relay = CloudflareRelay(file: FileManager.default.temporaryDirectory.appendingPathComponent("cloudflare-\(UUID().uuidString).json"))
+        let url = URL(string: "https://example.com/")!
+        await relay.searchBegan()
+        #expect(await relay.solve(host: "example.com", url: url) == nil)
+        await relay.searchEnded()
+        #expect(await relay.solve(host: "example.com", url: url) == nil)
+        #expect(solver.presents == [false, true])
+        #expect(await relay.solve(host: "example.com", url: url) == nil)
+        #expect(solver.presents == [false, true])  // refused: not asked again yet
     }
 
     @Test func withoutASolverPythonIsGivenNoRelay() async {
@@ -132,7 +160,7 @@ private final class HangingSolver: CloudflareSolving, @unchecked Sendable {
     private let lock = NSLock()
     private var started = 0, stopped = 0
     var counts: (started: Int, stopped: Int) { lock.withLock { (started, stopped) } }
-    func solve(url: URL, userAgent: String) async -> CloudflareClearance? {
+    func solve(url: URL, userAgent: String, present: Bool) async -> CloudflareClearance? {
         lock.withLock { started += 1 }
         try? await Task.sleep(for: .seconds(30))
         if Task.isCancelled { lock.withLock { stopped += 1 } }
@@ -140,6 +168,16 @@ private final class HangingSolver: CloudflareSolving, @unchecked Sendable {
     }
 }
 
+/// A check that never passes, recording whether each was allowed to come forward.
+private final class RefusingSolver: CloudflareSolving, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Bool] = []
+    var presents: [Bool] { lock.withLock { recorded } }
+    func solve(url: URL, userAgent: String, present: Bool) async -> CloudflareClearance? {
+        lock.withLock { recorded.append(present) }
+        return nil
+    }
+}
 
 /// A site on loopback: `/check` answers with Cloudflare's check, anything else with "ok".
 private final class SiteStub: @unchecked Sendable {

@@ -39,6 +39,25 @@ public final class CloudDriveBridge implements AutoCloseable {
     private final Path activity;
     private volatile Proxy proxy;
     private final java.util.concurrent.atomic.AtomicInteger configurationReads = new java.util.concurrent.atomic.AtomicInteger();
+    /**
+     * The `thread` a source declared when unwrapping its own Go multi-thread proxy (#10081), by the CDN link it
+     * wrapped, so the app can read that file on several connections without changing how any other link is read.
+     * The last 256 links, never sent anywhere.
+     */
+    private static final int REVEALED_LIMIT = 256;
+    private static final Map<String, Integer> revealed = Collections.synchronizedMap(new LinkedHashMap<>() {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) { return size() > REVEALED_LIMIT; }
+    });
+
+    private static void rememberRevealed(String address, int thread) {
+        if (thread > 1) revealed.put(address, thread); else revealed.remove(address);
+    }
+
+    /** The declared `thread` for a link this bridge unwrapped, or 0 when the link was not unwrapped. */
+    public static int revealedThread(String address) {
+        Integer thread = address == null ? null : revealed.get(address);
+        return thread == null ? 0 : thread;
+    }
 
     public CloudDriveBridge(Path cache) throws IOException {
         activity = cache.resolve("proxy-active");
@@ -528,7 +547,7 @@ public final class CloudDriveBridge implements AutoCloseable {
         if (accounts == null || original == null || !original.trim().startsWith("{")) return original;
         JSONObject ext = new JSONObject(original);
         boolean configured = false;
-        for (String key : List.of("quarkCookie", "ucCookie", "ucToken", "token")) if (!accounts.optString(key).isBlank()) configured = true;
+        for (String key : List.of("quarkCookie", "ucCookie", "ucToken", "token", "baiduCookie", "pan115Cookie")) if (!accounts.optString(key).isBlank()) configured = true;
         if (!configured) return original;
         if (ext.has("Cloud-drive")) {
             files.put("accounts", accounts.toString().getBytes(StandardCharsets.UTF_8));
@@ -711,11 +730,19 @@ public final class CloudDriveBridge implements AutoCloseable {
                 if (split > 0) fields.put(part.substring(0, split).trim(), part.substring(split + 1).trim());
             }
             String bduss = fields.getOrDefault("BDUSS", "");
+            String stoken = fields.getOrDefault("STOKEN", "");
+            String ptoken = fields.getOrDefault("PTOKEN", "");
             JSONObject current = readFty(saved);
             if (!bduss.isEmpty()) {
-                if (current == null || !bduss.equals(current.optString("bduss"))) {
+                // The same account signing in again keeps its BDUSS and rotates STOKEN/PTOKEN:
+                // comparing BDUSS alone would leave the plugin holding the dead tokens forever.
+                if (current == null || !bduss.equals(current.optString("bduss"))
+                        || (!stoken.isEmpty() && !stoken.equals(current.optString("stoken")))
+                        || (!ptoken.isEmpty() && !ptoken.equals(current.optString("ptoken")))) {
                     var value = new JSONObject().put("devuid", current == null ? "" : current.optString("devuid"))
-                        .put("stoken", fields.getOrDefault("STOKEN", "")).put("bduss", bduss).put("ptoken", fields.getOrDefault("PTOKEN", ""));
+                        .put("stoken", stoken.isEmpty() && current != null ? current.optString("stoken") : stoken)
+                        .put("bduss", bduss)
+                        .put("ptoken", ptoken.isEmpty() && current != null ? current.optString("ptoken") : ptoken);
                     Files.createDirectories(files);
                     Files.writeString(saved, com.github.catvod.spider.DexNative.encrypt(value.toString()), StandardCharsets.UTF_8);
                     System.err.println("CLOUD_ACCOUNT_RESTORED baidu");
@@ -849,7 +876,10 @@ public final class CloudDriveBridge implements AutoCloseable {
         return ext.toString();
     }
 
-    public String rewriteAddress(String address) {
+    public String rewriteAddress(String address) { return rewriteAddress(address, 0); }
+
+    private String rewriteAddress(String address, int depth) {
+        if (depth > 4) return address;
         // FongMi's player turns proxy://<query> into its local /proxy?<query> server; the aowu Bili spiders
         // (合集, 歌曲, 教育...) answer with these. Give it the loopback form the rules below already route.
         if (address.startsWith("proxy://")) address = "http://127.0.0.1:9978/proxy?" + address.substring("proxy://".length());
@@ -860,7 +890,24 @@ public final class CloudDriveBridge implements AutoCloseable {
         // Preserve Bili's dedicated progressive-MP4 resolver and plain HLS unwrapping.
         if (address.contains("do=bili") || address.contains("do=m3u8")) return address;
         if (address.matches("^http://(127\\.0\\.0\\.1|localhost)(:-?\\d+)?/proxy\\?.*")) {
-            return base() + "media?" + address.substring(address.indexOf('?') + 1);
+            String query = address.substring(address.indexOf('?') + 1);
+            // Aowu's drive lines wrap their CDN link in the plugin's own Go multi-thread proxy:
+            // /proxy?url=<encoded link>&thread=16&remove=true, with no `do`. That binary is an Android ELF
+            // and never listens here, and the plugin's Proxy needs `do=`, so the wrapper only ever answers
+            // 502. Its `thread` config is a switch: 1 or less already returns the bare link; above 1 the
+            // link is still right there in `url`, so hand that to the player instead of the dead wrapper.
+            Map<String,String> parameters = queryParameters(query);
+            if (!parameters.containsKey("do") && parameters.containsKey("url")) {
+                String inner = parameters.get("url").trim();
+                if ((inner.startsWith("http://") || inner.startsWith("https://")) && !inner.equals(address)) {
+                    // Keep the source's own concurrency hint for this exact CDN link. A `thread` of 1 or less
+                    // already means the bare link, so nothing is registered and playback stays untouched.
+                    try { rememberRevealed(inner, Integer.parseInt(parameters.getOrDefault("thread", "1").trim())); }
+                    catch (NumberFormatException ignored) { }
+                    return rewriteAddress(inner, depth + 1);
+                }
+            }
+            return base() + "media?" + query;
         }
         return address;
     }

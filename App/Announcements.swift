@@ -9,32 +9,25 @@ import TVCore
     /// Messages not shown yet; they put a New badge on Messages.
     var unread: [MessageFeed.Message] { pending }
     /// Every message for this build that is live now, read or not, in the feed's order: the Messages page.
-    var all: [MessageFeed.Message] { feed.messages.filter { $0.applies(to: build) } }
+    var all: [MessageFeed.Message] { feed.messages.filter { $0.applies(to: build) && !cleared.contains($0.id) } }
+    /// Whether any live message has been read and can be cleared from the page (#6155).
+    var hasReadMessages: Bool { all.contains { seen.contains($0.id) } }
     private var pending: [MessageFeed.Message] = []
     private var feed: MessageFeed
-    private var checking = false
-    private var lastChecked: Date?
+    private let cache: FeedCache<MessageFeed>
     private let build: MessageFeed.Build
     private let defaults: UserDefaults
-    private let address: URL
-    private static let interval: TimeInterval = 15 * 60
 
     init(defaults: UserDefaults = .standard, bundle: Bundle = .main) {
         self.defaults = defaults
-        var version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
-        var number = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
         var address = MessageFeed.address
         #if DEBUG
-        // QA: `-qaMessageFeed <url>` reads another feed (a file:// path works on simulators); `-qaVersion 1.7.7`
-        // and `-qaBuild 27` pretend to be another build.
+        // QA: `-qaMessageFeed <url>` reads another feed (a file:// path works on simulators).
         if let value = defaults.string(forKey: "qaMessageFeed"), let url = URL(string: value) { address = url }
-        if let value = defaults.string(forKey: "qaVersion") { version = value }
-        if defaults.object(forKey: "qaBuild") != nil { number = defaults.integer(forKey: "qaBuild") }
         #endif
-        build = MessageFeed.Build(appStore: Distribution.isAppStore, version: version, number: number)
-        self.address = address
-        feed = defaults.data(forKey: Keys.feed).flatMap { try? JSONDecoder().decode(MessageFeed.self, from: $0) } ?? MessageFeed(messages: [])
-        lastChecked = defaults.object(forKey: Keys.checked) as? Date
+        build = .app(defaults: defaults, bundle: bundle)
+        cache = FeedCache(name: "messages", address: address, empty: MessageFeed(messages: []), defaults: defaults)
+        feed = cache.feed
         // Packaging builds never surface pending website messages.
         pending = []
     }
@@ -42,8 +35,9 @@ import TVCore
     /// Asks whether the feed changed at most every quarter hour (`force`, as pulling to refresh, asks anyway); an
     /// unchanged feed costs a 304 without a body. Between checks the saved copy decides (a message may have started).
     func check(force: Bool = false) async {
-        // Packaging builds: no website message alerts (including support / ifdian notices).
-        pending = []
+        await cache.check(force: force)
+        if feed != cache.feed { feed = cache.feed }
+        refresh()
     }
 
     /// Records the message on screen as shown. The next one follows after a moment: an alert presented
@@ -58,6 +52,15 @@ import TVCore
         }
     }
 
+    /// Hides every read message from the page for good; unread ones stay, and a cleared message
+    /// never pops up again because clearing only takes messages already recorded as shown (#6155).
+    func clearReadMessages() {
+        let read = all.map(\.id).filter { seen.contains($0) && !cleared.contains($0) }
+        guard !read.isEmpty else { return }
+        defaults.set(Array((cleared + read).suffix(200)), forKey: Keys.cleared)
+        refresh()
+    }
+
     /// Records every live message as shown, as when someone reads them on the Messages page.
     func markAllRead() {
         let new = all.map(\.id).filter { !seen.contains($0) }
@@ -67,6 +70,7 @@ import TVCore
     }
 
     private var seen: [String] { defaults.stringArray(forKey: Keys.seen) ?? [] }
+    private var cleared: [String] { defaults.stringArray(forKey: Keys.cleared) ?? [] }
 
     private func refresh() {
         // Packaging builds: keep the alert queue empty even if a cached feed exists.
@@ -74,10 +78,8 @@ import TVCore
     }
 
     private enum Keys {
-        static let feed = "messages.feed"
-        static let validator = "messages.validator"
-        static let checked = "messages.lastChecked"
         static let seen = "messages.seen"
+        static let cleared = "messages.cleared"
     }
 }
 
@@ -127,6 +129,7 @@ struct MessagesView: View {
     @Environment(\.openURL) private var openURL
     /// The messages that were unread when the page opened; they keep a dot while it is on screen.
     @State private var fresh: Set<String> = []
+    @State private var confirmingClear = false
 
     var body: some View {
         let messages = announcements.all
@@ -137,6 +140,13 @@ struct MessagesView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 12) {
+                        if announcements.hasReadMessages {
+                            HStack {
+                                Spacer()
+                                Button(L10n.text("Clear Read Messages"), role: .destructive) { confirmingClear = true }
+                                    .accessibilityIdentifier("messages.clearRead")
+                            }
+                        }
                         ForEach(messages) { card($0) }
                     }
                     .pageContainer()
@@ -149,6 +159,12 @@ struct MessagesView: View {
         #endif
         .screenBackdrop()
         .screenTitle(L10n.text("Messages"))
+        .confirmationDialog(L10n.text("Clear read messages?"), isPresented: $confirmingClear, titleVisibility: .visible) {
+            Button(L10n.text("Clear Read Messages"), role: .destructive) { announcements.clearReadMessages() }
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L10n.text("Read messages are removed from this page. Unread messages stay."))
+        }
         // Read at once, so a waiting message doesn't pop up over the page, and again after the check.
         .task { read(); await announcements.check(); read() }
     }

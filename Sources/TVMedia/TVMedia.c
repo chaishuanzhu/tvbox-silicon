@@ -82,6 +82,9 @@ struct TVMInput {
     /// The stream whose Dolby Vision configuration is stale: profile 7 declared, but no RPU in its first frames (a base
     /// layer kept alone, its RPUs and enhancement layer stripped). It is the HDR10 base it is; -1 when none.
     int doviAbsent;
+    /// The streams (a bit each, the first 64) whose container declares their Dolby Vision, before `probe_colors` adds
+    /// what one left out.
+    uint64_t doviDeclared;
 };
 
 static int input_read(void *opaque, uint8_t *buffer, int size) {
@@ -234,12 +237,19 @@ static void probe_dovi_layer(TVMInput *input) {
 }
 
 /// A picture whose container doesn't say how its colours are coded (an x265 encode in MKV, often) says it in
-/// its frames: whether it is HDR10 or HLG must be known before the plan is made.
+/// its frames: whether it is HDR10 or HLG must be known before the plan is made. A full-range HEVC picture with
+/// no Dolby Vision configuration is read too, whatever transfer the container names: a remux that dropped the
+/// configuration may have tagged profile 5's IPT picture PQ and BT.2020 instead, and only its first frame's
+/// metadata tells it from HDR10 (`restore_dolby_vision`). A limited-range picture is an HDR10 base, never
+/// profile 5, so it isn't decoded for this.
 static void probe_colors(AVFormatContext *format) {
     for (unsigned index = 0; index < format->nb_streams; index++) {
         AVCodecParameters *par = format->streams[index]->codecpar;
         if (par->codec_type == AVMEDIA_TYPE_VIDEO) restore_dolby_vision(format->streams[index], NULL);
-        if (par->codec_type != AVMEDIA_TYPE_VIDEO || par->color_trc != AVCOL_TRC_UNSPECIFIED) continue;
+        int unnamed = par->color_trc == AVCOL_TRC_UNSPECIFIED;
+        int bareVision = par->codec_id == AV_CODEC_ID_HEVC && par->color_range != AVCOL_RANGE_MPEG &&
+                         !av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
+        if (par->codec_type != AVMEDIA_TYPE_VIDEO || (!unnamed && !bareVision)) continue;
         if (par->codec_id != AV_CODEC_ID_HEVC && par->codec_id != AV_CODEC_ID_H264 && par->codec_id != AV_CODEC_ID_AV1) return;
         const AVCodec *codec = avcodec_find_decoder(par->codec_id);
         AVCodecContext *decoder = codec ? avcodec_alloc_context3(codec) : NULL;
@@ -251,8 +261,10 @@ static void probe_colors(AVFormatContext *format) {
                 av_packet_unref(packet);
                 if (sent < 0 && sent != AVERROR(EAGAIN)) break;
                 if (avcodec_receive_frame(decoder, frame) < 0) continue;
-                par->color_trc = frame->color_trc; par->color_primaries = frame->color_primaries;
-                par->color_space = frame->colorspace;
+                if (unnamed) {
+                    par->color_trc = frame->color_trc; par->color_primaries = frame->color_primaries;
+                    par->color_space = frame->colorspace;
+                }
                 restore_dolby_vision(format->streams[index], frame);
                 break;
             }
@@ -380,6 +392,11 @@ static TVMInput *open_input(void *context, TVMReadFunction read, TVMInterruptFun
     status = avformat_find_stream_info(format, NULL);
     if (status < 0) { tvm_close(input); fail(error, errorSize, status, "stream info"); return NULL; }
     if (!prepare) return input;
+    for (unsigned index = 0; index < format->nb_streams && index < 64; index++) {
+        const AVCodecParameters *par = format->streams[index]->codecpar;
+        if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF))
+            input->doviDeclared |= 1ULL << index;
+    }
     if (size >= 0) probe_colors(format);
     // Any of its packets tells (the first read, or one after those `probe_colors` decoded); the rewind below follows.
     if (size >= 0) probe_dovi_layer(input);
@@ -462,6 +479,7 @@ int tvm_stream(const TVMInput *input, int index, TVMStream *out) {
         out->doviProfile = record->dv_profile; out->doviLevel = record->dv_level;
         out->doviCompatibility = record->dv_bl_signal_compatibility_id;
     }
+    out->doviUndeclared = out->doviProfile > 0 && index < 64 && !(input->doviDeclared >> index & 1);
     if (input->doviAbsent == index) out->doviProfile = out->doviLevel = out->doviCompatibility = -1;
     out->doviEnhancement = input->doviLayerStream == index ? input->doviLayer : 0;
     out->doviSeparateLayer = input->doviLayerStream == index && input->doviSeparate;
@@ -1338,7 +1356,7 @@ static void strip_adts(AVPacket *packet) {
 }
 
 TVMCursor *tvm_cursor_create(TVMInput *input, const TVMTrack *tracks, int count, int64_t offset) {
-    if (count <= 0 || count > 64) return NULL;
+    if (count <= 0 || count > 128) return NULL; // more than `RemuxPlan.make` ever asks for
     TVMCursor *cursor = av_mallocz(sizeof(TVMCursor));
     if (!cursor) return NULL;
     int streams = (int)input->format->nb_streams;

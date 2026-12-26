@@ -11,13 +11,20 @@ public protocol RemuxSource: Sendable {
     func read(at offset: Int64, count: Int) async throws -> Data
     /// Bytes received so far and from where, for the player's speed readout; nil for a local file.
     var transfer: (received: Int64, host: String?)? { get }
+    /// Whether every byte is on this device already (a downloaded or the viewer's own file): reading ahead of the
+    /// player costs no network time. False for anything read from a link, a drive or a plugin's server.
+    var isOnDevice: Bool { get }
     /// The file's length in seconds, once the repackager has read its header (#702): a cloud file sizes its read-ahead from it.
     func learned(duration seconds: Double) async
+    /// Seconds of video held in memory past the last read.
+    var bufferedAhead: Double { get }
     func close() async
 }
 
 extension RemuxSource {
     public func learned(duration seconds: Double) async {}
+    public var isOnDevice: Bool { false }
+    public var bufferedAhead: Double { 0 }
 }
 
 /// One file played through the repackager. FFmpeg runs on a thread of its own, which reads through `source`,
@@ -693,7 +700,11 @@ final class RemuxSession: @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
         let source = source
         let task = Task {
-            do { result.data = try await source.read(at: offset, count: size) } catch { result.error = error }
+            do {
+                // A passing -1004 while reading an open range response escapes `StreamingRemuxSource.reopen` and
+                // used to fail the segment and send AVPlayer HTTP 500; give it a short bounded retry here instead.
+                result.data = try await RemuxReadRecovery.perform { try await source.read(at: offset, count: size) }
+            } catch { result.error = error }
             done.signal()
         }
         while done.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
@@ -795,7 +806,8 @@ final class RemuxSession: @unchecked Sendable {
         return RemuxPlan.Stream(index: index, kind: kind, codec: text(raw.codec), profile: Int(raw.profile), level: Int(raw.level),
                                 width: Int(raw.width), height: Int(raw.height), bitDepth: Int(raw.bitDepth), chroma: Int(raw.chroma),
                                 frameRate: raw.frameRate, colorTransfer: Int(raw.colorTransfer), doviProfile: Int(raw.doviProfile),
-                                doviCompatibility: Int(raw.doviCompatibility), doviEnhancement: Int(raw.doviEnhancement),
+                                doviCompatibility: Int(raw.doviCompatibility), doviUndeclared: raw.doviUndeclared != 0,
+                                doviEnhancement: Int(raw.doviEnhancement),
                                 doviSeparateLayer: raw.doviSeparateLayer != 0,
                                 intraRefresh: raw.intraRefresh != 0, interlaced: raw.interlaced != 0,
                                 sampleRate: Int(raw.sampleRate), channels: Int(raw.channels),

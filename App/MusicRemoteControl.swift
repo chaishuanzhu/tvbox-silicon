@@ -32,7 +32,8 @@ extension Store {
     #endif
 
     private let store: Store
-    private var active = false
+    /// Music has the system's Now Playing: its song and its commands.
+    private(set) var active = false
     private var targets: [(MPRemoteCommand, Any)] = []
     private var artworkURL: URL?
     /// Made once per cover: every new artwork object makes the Dynamic Island animate the cover again (#4099).
@@ -102,22 +103,12 @@ extension Store {
     private var state: State {
         let music = store.music
         return State(track: music.track?.id, phase: music.phase, duration: music.duration, index: music.queue?.index,
-                     count: music.queue?.tracks.count ?? 0, seekingTo: music.seekingTo, video: store.playing != nil || videoFloats,
+                     count: music.queue?.tracks.count ?? 0, seekingTo: music.seekingTo, video: store.playing != nil || store.videoFloats,
                      repeatMode: music.activeRepeat, shuffled: music.shuffled,
                      liked: music.track.map { store.favorites.contains(.music($0)) } ?? false, advances: music.canAdvance,
                      rate: music.playbackRate, lyrics: music.lyrics?.plainText, showsLine: showsLine, line: showsLine ? line(music) : nil,
                      lyricMode: UserDefaults.standard.string(forKey: Self.lyricModeKey), isCar: isCar,
                      readAloud: NovelReadAloud.shared.isActive)
-    }
-
-    /// A video plays on in Picture in Picture after its screen closed (`FloatingPlayback`): it keeps Now Playing and
-    /// the remote commands, as an open player does. Taking them back meant Play/Pause drove both at once.
-    private var videoFloats: Bool {
-        #if os(iOS)
-        FloatingPlayback.shared.parked != nil
-        #else
-        false
-        #endif
     }
 
     private var showsLine: Bool {
@@ -174,7 +165,7 @@ extension Store {
 
     private func update() {
         let music = store.music, center = MPNowPlayingInfoCenter.default()
-        guard let track = music.track, store.playing == nil, !videoFloats, !NovelReadAloud.shared.isActive else {
+        guard let track = music.track, store.playing == nil, !store.videoFloats, !NovelReadAloud.shared.isActive else {
             if active {
                 active = false
                 for (command, target) in targets { command.removeTarget(target) }
@@ -185,7 +176,7 @@ extension Store {
                 let videoHolds = store.playing != nil
                 #else
                 // A video floating in Picture in Picture keeps its own (`VideoNowPlaying`).
-                let videoHolds = videoFloats
+                let videoHolds = store.videoFloats
                 #endif
                 if !videoHolds {
                     center.nowPlayingInfo = nil
@@ -224,6 +215,9 @@ extension Store {
         commands.likeCommand.isEnabled = true
         commands.likeCommand.isActive = current.liked
         commands.previousTrackCommand.isEnabled = true
+        // A podcast's Lock Screen skips back 15 and ahead 30 seconds, as Podcasts' does (#7406); songs keep Previous and Next.
+        commands.skipBackwardCommand.isEnabled = music.isPodcast
+        commands.skipForwardCommand.isEnabled = music.isPodcast
 
         // CarPlay shows no lyrics of its own, so with Lyrics in Now Playing on the line being sung takes the title's
         // place there and on the Lock Screen, with the song and artist under it (#5249).
@@ -348,6 +342,17 @@ extension Store {
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             music.seek(to: event.positionTime); return .success
         }
+        commands.skipBackwardCommand.preferredIntervals = [15]
+        commands.skipForwardCommand.preferredIntervals = [30]
+        on(commands.skipBackwardCommand) { music, event in
+            music.skip(by: -((event as? MPSkipIntervalCommandEvent)?.interval ?? 15)); return .success
+        }
+        on(commands.skipForwardCommand) { music, event in
+            music.skip(by: (event as? MPSkipIntervalCommandEvent)?.interval ?? 30); return .success
+        }
+        // Only while a podcast plays (`update`).
+        commands.skipBackwardCommand.isEnabled = false
+        commands.skipForwardCommand.isEnabled = false
     }
 }
 #endif

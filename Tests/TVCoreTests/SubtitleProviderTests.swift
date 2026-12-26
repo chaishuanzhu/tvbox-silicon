@@ -65,6 +65,23 @@ private func expectKind(_ kind: String, _ body: () async throws -> Void) async {
         #expect(named.episode == 7)
     }
 
+    /// A drive source names an episode by its file with the folder's note after it: the note's number is not the episode (#8637).
+    @Test func hintFromDriveFiles() {
+        func hint(_ video: String, _ episode: String) -> SubtitleHint {
+            SubtitleHint(video: video, episodeName: episode, year: nil, fileName: nil, languages: ["zh-Hans"])
+        }
+        let note = "【01 第一季（2022）全8集 4K（AMZN.WEB-DL.HEVC.HDR.DDP-HDCTV）】"
+        #expect(hint("侠探杰克第一季", "[4.8GB]04.mkv" + note).episode == 4)
+        let second = hint("侠探杰克", "[4.8GB]07.mkv【02 第二季】")
+        #expect(second.season == 2)
+        #expect(second.episode == 7)
+        #expect(hint("信号", "[3.3GB]1.mkv【X 信号】").episode == 1)
+        #expect(hint("Show", "[6.5GB]Show.2025.S01E17.2160p.mp4【太阳鱼 02】").episode == 17)
+        let film = hint("泥面人", "[11.7GB]2026.2160p.AMZN.WEB-DL.DDP5.1.DV.HDR.H.265.mkv【03 泥面人（2026）】")
+        #expect(film.episode == nil)
+        #expect(film.season == nil)
+    }
+
     @Test func languagesNormalize() {
         #expect(SubtitleLanguage.normalized("chs") == "zh-Hans")
         #expect(SubtitleLanguage.normalized("zh_TW") == "zh-Hant")
@@ -458,6 +475,49 @@ private func temporaryCache() -> SubtitleResourceCache {
         #expect(SubtitleFileChoiceStore.choice(for: "show", episode: "ep1", defaults) == nil)
         #expect(SubtitleFileChoiceStore.choice(for: "show", episode: "ep2", defaults) == own)
         #expect(SubtitleFileChoiceStore.choice(for: "show", defaults) == shared)
+    }
+
+    @Test func latestChoiceIsTheLastPickForAnotherEpisode() throws {
+        let name = "SubtitleFileChoiceLatestTests-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defaults.removePersistentDomain(forName: name)
+        let first = candidate("assrt", "ep1"), second = candidate("opensubtitles", "ep2")
+
+        // Nothing picked yet, and a title-wide legacy pick does not count (#8637).
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "show", excluding: "ep3", defaults) == nil)
+        SubtitleFileChoiceStore.remember(first, for: "show", defaults)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "show", excluding: "ep3", defaults) == nil)
+
+        SubtitleFileChoiceStore.remember(first, for: "show", episode: "ep1", defaults)
+        SubtitleFileChoiceStore.remember(second, for: "show", episode: "ep2", defaults)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "show", excluding: "ep3", defaults) == second)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "show", excluding: "ep2", defaults) == first)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "other", excluding: "ep3", defaults) == nil)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: nil, excluding: "ep3", defaults) == nil)
+
+        // Off in the third episode: no earlier pick comes back there or in the next, until the next pick.
+        SubtitleFileChoiceStore.remember(nil, for: "show", episode: "ep3", defaults)
+        #expect(SubtitleFileChoiceStore.choice(for: "show", episode: "ep3", defaults) == nil)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "show", excluding: "ep3", defaults) == nil)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "show", excluding: "ep4", defaults) == nil)
+        #expect(SubtitleFileChoiceStore.choice(for: "show", episode: "ep2", defaults) == second)
+        SubtitleFileChoiceStore.remember(first, for: "show", episode: "ep4", defaults)
+        #expect(SubtitleFileChoiceStore.latestChoice(for: "show", excluding: "ep5", defaults) == first)
+    }
+
+    @Test func aReusedSourceNeedsAFileOfThisEpisode() {
+        let previous = candidate("s", "old", title: "Show.S01E03")
+        let hint = SubtitleHint(title: "Show", season: 1, episode: 4)
+        func match(_ found: SubtitleCandidate...) -> String? {
+            SubtitleFileChoiceStore.match(in: found, continuing: previous, hint: hint)?.key
+        }
+        #expect(match(candidate("s", "unnamed", title: "Show"), candidate("s", "ep3", title: "Show.S01E03"),
+                      candidate("s", "ep4", title: "Show.S01E04")) == "ep4")
+        #expect(match(candidate("s", "said", title: "Show", episode: 4)) == "said")
+        #expect(match(candidate("s", "season2", title: "Show.S02E04")) == nil)
+        #expect(match(candidate("s", "english", title: "Show.S01E04", language: "en")) == nil)
+        #expect(match(candidate("s", "forced", title: "Show.S01E04", forced: true)) == nil)
+        #expect(match(candidate("other", "ep4", title: "Show.S01E04")) == nil)
     }
 }
 

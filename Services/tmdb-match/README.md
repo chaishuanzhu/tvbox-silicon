@@ -200,3 +200,10 @@ episode numbers. A failed build is not retried for 5 minutes. With nothing kept 
 reasons. A build makes at most about 30 outside requests (Workers Free allows 50).
 
 Add the table to an existing database with `migrations/0005-calendars.sql`.
+
+## Client check
+
+The app proves itself two ways (`Sources/TVCore/ServerPass.swift`): an App Attest pass (`X-Yingxia-Pass`, issued and read
+here: `src/attest.ts`, `src/attest-routes.ts`) and a signature with the build key (`X-Yingxia-Sig`). Every Worker hands
+both to `yingxia-guard`, a private Worker, by service binding (`src/guard.ts`, the same file in each Worker) and sends its
+answer when it refuses. Without the guard, or when it fails, every request goes on.

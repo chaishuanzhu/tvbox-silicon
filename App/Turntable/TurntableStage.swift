@@ -4,6 +4,7 @@ import Foundation
 import os
 import SceneKit
 import simd
+import TVCore
 
 /// One record on the shelf: a song in the queue.
 struct TurntableRecord: Equatable, Sendable {
@@ -19,6 +20,7 @@ struct TurntableInputs: Equatable, Sendable {
     /// The song playing: the record that belongs on the platter.
     var current: Int?
     var playing = false
+    var rotation = TurntableRotation.standard
     /// How far through the song, 0...1: where the stylus is between the lead-in and the run-out.
     var progress: Double = 0
     /// Whether the shelf is pulled out beside the deck.
@@ -106,8 +108,6 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
     /// The shelf's light category: it has lights of its own (buildLights), and the deck's don't reach it.
     private static let shelfCategory = 1 << 5
     private static let guardOpen: Float = -74.716
-    /// 33⅓ rpm, clockwise from above.
-    private static let platterSpeed: Float = -2 * .pi * (100.0 / 3.0) / 60
     /// Sleeves are drawn smaller than the deck, so the column fits beside it; a record grows as it flies to the platter.
     private static let sleeveScale: Float = 0.62
     private static let loadDuration: Float = 2.0
@@ -221,6 +221,12 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
     private var shownOrbit = SIMD2<Float>(0, 0)
     /// The raised lid's box in the deck's space, for the framing, and the angle it was measured at.
     private var lidBox: (low: SIMD3<Float>, high: SIMD3<Float>, angle: Float)?
+    /// The camera eases towards the same fit while the platter spins. Only the viewport, panels and lid change it.
+    private struct Framing: Equatable {
+        let aspect, top, bottom, lid: Float
+        let beside: Bool
+    }
+    private var fitted: (framing: Framing, eye: SIMD3<Float>)?
     private var sleeves: [Int: SCNNode] = [:]
     private var sleeveIDs: [Int: String] = [:]
     /// Each sleeve's place in the column as last posed (its distance from the front, its lean, the caption's room).
@@ -516,7 +522,7 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
 
         let deckMoves = stepDeck(dt, wanted: wanted, inputs: inputs)
         let armMoves = stepArm(dt, inputs: inputs, wanted: wanted)
-        let index = inputs.records.firstIndex { $0.id == seatedID }
+        let index = seatedID == wanted ? inputs.current : inputs.records.firstIndex { $0.id == seatedID }
         let viewMoves = layoutCamera(dt, inputs: inputs, orbit: SIMD2(state.orbitYaw, state.orbitPitch))
         let newCovers = appliedCovers != state.coversVersion
         layoutShelf(dt, scroll: Float(state.scroll), inputs: inputs, covers: state.covers, coversVersion: state.coversVersion)
@@ -584,7 +590,7 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
 
         // The platter spins up quickly and runs down slowly.
         let spin = seated && inputs.playing && needleDown
-        let target = spin ? Self.platterSpeed : 0
+        let target = spin ? inputs.rotation.radiansPerSecond : 0
         platterVelocity += (target - platterVelocity) * (1 - exp(-dt * (spin ? 3.5 : 1.1)))
         // Run down to a standstill: an easing never quite gets there, and the stage would never be still.
         if abs(target - platterVelocity) < 0.002 { platterVelocity = target }
@@ -775,9 +781,9 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
                 node = spare.popLast() ?? makeSleeve()
                 if node.parent == nil { shelf.addChildNode(node) }
                 sleeves[index] = node
+                node.name = "sleeve#\(index)"
+                node.isHidden = false
             }
-            node.name = "sleeve#\(index)"
-            node.isHidden = false
             if sleeveIDs[index] != record.id || appliedCovers != coversVersion {
                 if sleeveIDs[index] != record.id || coverMissing(node) {
                     dress(node, record: record, cover: covers[record.id])
@@ -1075,7 +1081,7 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
                 armYaw = yaw(for: Float(was.inputs.progress))
                 armPitch = was.inputs.playing ? shape.armLowered : shape.armRaised
                 guardAngle = Self.guardOpen
-                if was.inputs.playing { platterVelocity = Self.platterSpeed }
+                if was.inputs.playing { platterVelocity = was.inputs.rotation.radiansPerSecond }
             }
         }
         turnFade = 0
@@ -1135,9 +1141,17 @@ final class TurntableStage: NSObject, SCNSceneRendererDelegate, @unchecked Senda
         // The part of the view the deck fills, from -1 to 1 across and up: right of the shelf (or the lyrics), on a tall view
         // as on a wide one, so the shelf and the deck are always side by side.
         let low = -1 + 2 * bottom + 0.06, high = 1 - 2 * top - 0.04
-        let across: (Float, Float) = browsing || inputs.aside ? (portrait ? (-0.12, 0.97) : (-0.12, 0.94)) : (-0.9, 0.9)
+        let beside = browsing || inputs.aside
+        let across: (Float, Float) = beside ? (portrait ? (-0.12, 0.97) : (-0.12, 0.94)) : (-0.9, 0.9)
         let up: (Float, Float) = (low, high)
-        let position = fit(look: look, across: across, up: up, tanH: tanH, tanV: tanV)
+        let position: SIMD3<Float>
+        let framing = Framing(aspect: aspect, top: top, bottom: bottom, lid: lidAngle, beside: beside)
+        if let fitted, fitted.framing == framing {
+            position = fitted.eye
+        } else {
+            position = fit(look: look, across: across, up: up, tanH: tanH, tanV: tanV)
+            fitted = (framing, position)
+        }
         let distance = simd_length(position - deck.simdWorldPosition)
         // A new shape of view (a resize, a turn of the phone) frames at once instead of gliding.
         if abs(aspect - lastAspect) > lastAspect * 0.01 { reshaping = 0.7 } else { reshaping = max(0, reshaping - dt) }

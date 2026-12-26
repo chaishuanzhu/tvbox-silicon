@@ -83,6 +83,60 @@ final class TVNavigationUITests: XCTestCase {
 
     /// Back still closes a loading episode once the transport bar has taken focus: it shows the episode
     /// buttons, focus moves onto one, and AVKit then kept the press to itself until the picture started.
+    /// Select over a playing live channel opens the channel list on the channel playing (#8742, #6686); moving left goes to
+    /// its group, another group shows its channels, and a pick plays it. Back closes the list and keeps the player, and
+    /// up and down still change channel.
+    func testSelectOpensTheLiveChannelList() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "live", "-qaPage", "player-live:http://127.0.0.1:8776", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/stall-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        func row(_ number: Int) -> XCUIElement { app.buttons["live.list.Channel \(number)"] }
+        // The clicks are offered once the picture shows and AVKit's bar has gone.
+        sleep(20)
+        remote.press(.select)
+        XCTAssertTrue(row(5).waitForExistence(timeout: 8), "Select did not open the channel list")
+        sleep(1)
+        XCTAssertTrue(row(5).hasFocus, "The list did not open on the channel playing")
+        remote.press(.menu); sleep(2)
+        XCTAssertFalse(row(5).exists, "Back did not close the list")
+        remote.press(.down); sleep(8)
+        remote.press(.select)
+        XCTAssertTrue(row(6).waitForExistence(timeout: 8))
+        sleep(1)
+        XCTAssertTrue(row(6).hasFocus, "Down did not change the channel")
+        remote.press(.left); sleep(1)
+        XCTAssertTrue(app.buttons["News"].hasFocus, "Left did not go to the channel's group")
+        remote.press(.down); sleep(1)
+        XCTAssertTrue(row(11).waitForExistence(timeout: 5), "The next group did not show its channels")
+        remote.press(.right); sleep(1)
+        remote.press(.select); sleep(8)
+        XCTAssertFalse(row(11).exists, "Picking a channel did not close the list")
+        remote.press(.select)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'live.list.Channel 1' AND isSelected == true")).firstMatch
+            .waitForExistence(timeout: 8), "The picked channel is not playing")
+        // The recent channels stand above the groups (#10109, #10028), and the groups stay while one of them plays.
+        let recent = app.buttons["Recent"]
+        remote.press(.left); sleep(1)
+        for _ in 0..<5 where !recent.hasFocus { remote.press(.up); sleep(1) }
+        XCTAssertTrue(recent.hasFocus, "The recent channels are not above the groups")
+        sleep(1)
+        if let folder = ProcessInfo.processInfo.environment["PLAYER_SHOTS"] {
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: folder + "/tv-recent.png"))
+        }
+        XCTAssertTrue(row(6).exists, "A channel watched before is not in the recent channels")
+        XCTAssertFalse(row(1).exists)
+        remote.press(.right); sleep(1)
+        for _ in 0..<3 where !row(6).hasFocus { remote.press(.down); sleep(1) }
+        remote.press(.select); sleep(8)
+        remote.press(.select)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier == 'live.list.Channel 6' AND isSelected == true")).firstMatch
+            .waitForExistence(timeout: 8), "The recent channel is not playing")
+        XCTAssertTrue(app.buttons["News"].exists, "The playlist's groups went away")
+    }
+
     func testBackWhileAnEpisodeLoadsClosesThePlayerFromTheTransportBar() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-qaSection", "sites", "-qaPage", "play-source:qa-stream-stall", "-qaIsolatedData", "1",
@@ -777,6 +831,36 @@ final class TVNavigationUITests: XCTestCase {
         XCTAssertFalse(panel.exists, "The Episodes tab stayed open after choosing an episode")
     }
 
+    /// The Episodes tab of a show with one line, opened on a later episode: its tiles are drawn, and Down reaches the one playing.
+    func testPlayerEpisodesTabShowsASingleLine() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "play-source:qa-standard", "-qaIsolatedData", "1",
+                               "-qaVideoID", "12", "-qaEpisodeName", "第03集",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json", "-autoPlayNextEpisode", "NO",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? "\(focused.elementType.rawValue):\(focused.identifier):\(focused.label)" : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        _ = waiting.waitForExistence(timeout: 15)
+        for _ in 0..<30 where waiting.exists { sleep(1) }
+        XCTAssertFalse(waiting.exists, "The picture did not start")
+        sleep(2)
+        remote.press(.select); sleep(2)
+        let panel = app.descendants(matching: .any)["player.episodes.panel"]
+        for _ in 0..<4 where !panel.exists { remote.press(.down); sleep(2) }
+        XCTAssertTrue(panel.exists, "No Episodes tab")
+        sleep(1)
+        snap("episodes tab")
+        let tile = app.buttons["第03集"]
+        XCTAssertTrue(tile.exists, "The episode playing has no tile")
+        for _ in 0..<2 where !tile.hasFocus { remote.press(.down); sleep(1) }
+        snap("episode focused")
+        XCTAssertTrue(tile.hasFocus, "Down did not reach the episode playing: \(focus())")
+    }
+
     /// Who watched a title, with the Siri Remote, against the live servers (Clayface, TMDB movie 1400940, has an audience):
     /// Right from the title page's actions reaches the audience row, which opens the Audience page; a person opens their
     /// profile, whose top (member card, points) Up scrolls back to; Menu then steps back to Discover. The row sat below the
@@ -889,6 +973,39 @@ final class TVNavigationUITests: XCTestCase {
     }
 
     /// Poster titles are part of their card's label, so look for the text anywhere in a label.
+    /// Settings > Subtitle Style > Font Color > Red: the number follows each press, and so does the colour's own page
+    /// on the way back. Both stood still until the page was opened again (#10170).
+    func testSubtitleColorNumbersFollowThePresses() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "settings", "-qaPage", "subtitle-style", "-qaIsolatedData", "1", "-qaVersion", "999.0", "-updates.announcedVersion", "999.0",
+                               "-qaSubscription", "http://127.0.0.1:8776/stall-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? focused.label : "none" }
+        func go(to label: String) {
+            for _ in 0..<24 where !focus().hasPrefix(label) { remote.press(.down); usleep(400_000) }
+            XCTAssertTrue(focus().hasPrefix(label), "\(label) did not take focus: \(focus())")
+        }
+        XCTAssertTrue(shown("Use Custom Style", in: app).waitForExistence(timeout: 60), "The style page did not appear")
+        sleep(2)
+        for _ in 0..<3 where !focus().hasPrefix("Subtitles") { remote.press(.right); sleep(1) }
+        go(to: "Font Color")
+        remote.press(.select); sleep(2)
+        go(to: "Red")
+        XCTAssertTrue(focus().contains("100%"), focus())
+        remote.press(.select); sleep(2)
+        go(to: "Smaller")
+        remote.press(.select); sleep(1)
+        XCTAssertTrue(shown("95%", in: app).exists, "The number did not follow the first press")
+        remote.press(.select); sleep(1)
+        XCTAssertTrue(shown("90%", in: app).exists, "The number did not follow the second press")
+        remote.press(.menu); sleep(2)
+        go(to: "Red")
+        XCTAssertTrue(focus().contains("90%"), "The colour's page kept the old number: \(focus())")
+    }
+
     private func shown(_ text: String, in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
     }

@@ -38,20 +38,31 @@ public actor EmbeddedNodeHost {
         guard Self.available else {
             throw TVError.unsupported(L10n.text("This device can't run CatPawOpen sources."))
         }
+        async let settings = PluginDownloads.shared.settings(beside: bundleURL, http: http)
         let data = try await PluginDownloads.shared.data(at: bundleURL, http: http)
+        let settingsData = await settings
         try Task.checkCancellation()
         // Each address runs its own copy and settings: Node keeps a started bundle for the app's lifetime.
         let key = PluginChecksum.sha256(Data((bundleURL.absoluteString + "\n" + origin.absoluteString).utf8))
         let root = Self.storageRoot
+        PreparedPlugins.shared.use(key)
         let bundle = root.appendingPathComponent("Bundles/" + key + "-" + PluginChecksum.sha256(data) + ".js")
         try FileManager.default.createDirectory(at: bundle.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: bundle.path) { try data.write(to: bundle, options: .atomic) }
+        var settingsPath = ""
+        if let settingsData {
+            let file = root.appendingPathComponent("Bundles/" + key + "-" + PluginChecksum.sha256(settingsData) + ".config.js")
+            if !FileManager.default.fileExists(atPath: file.path) { try settingsData.write(to: file, options: .atomic) }
+            settingsPath = file.path
+        }
         var params = params
         if let path = site.raw["catPawOpen"]?.string { params["catPawOpen"] = path }
         let operationID = UUID().uuidString
         let input: [String: JSONValue] = [
             "operationId": .string(operationID),
             "bundle": .string(bundle.path), "api": .string(bundleURL.absoluteString),
+            // Empty when the app couldn't have them: Node then asks for them itself.
+            "settings": .string(settingsPath),
             "profile": .string(root.appendingPathComponent("Profiles/" + key).path),
             // Saved Quark/UC/Baidu sign-ins, which bundles with a config center take as their own.
             "cloudAccounts": .string(CloudDriveAccounts.pluginFileURL.path),
@@ -111,6 +122,18 @@ public actor EmbeddedNodeHost {
               let answer = try? await send(body, to: control),
               let envelope = try? JSONDecoder().decode([String: JSONValue].self, from: answer) else { return false }
         return envelope["result"] == .bool(true)
+    }
+
+    /// Ends every bundle with no call under way and nothing playing through its server (main.mjs `trimIdle`); each one's
+    /// next call starts it again. For an app that has left the screen (BackgroundMemory): each bundle's worker keeps a
+    /// heap of its own while the app is suspended. Never starts Node.
+    public func releaseIdle() async {
+        guard let control, let current = try? await control.value, current.port != nil,
+              let body = try? JSONEncoder().encode(["trim": true]),
+              let answer = try? await send(body, to: current, controlOnly: true),
+              let envelope = try? JSONDecoder().decode([String: JSONValue].self, from: answer),
+              case .number(let ended)? = envelope["result"], ended > 0 else { return }
+        Diagnostics.shared.record(.info, "node.start", "ended \(Int(ended)) idle bundle(s) in the background")
     }
 
     private func send(_ body: Data, to control: Control, controlOnly: Bool = false) async throws -> Data {
@@ -322,6 +345,11 @@ public actor EmbeddedNodeHost {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? excluded.setResourceValues(values)
+        // Node looks for the nearest package.json above a bundle, out of the app's own folder if there is none before: one
+        // up there that iOS won't let the app read failed every bundle ("Cannot read package config"). An empty one here
+        // ends the search, as on the Mac (`LocalJarHost`); it sets no module type.
+        let packageFile = root.appendingPathComponent("package.json")
+        if !manager.fileExists(atPath: packageFile.path) { try? Data("{}\n".utf8).write(to: packageFile) }
         return root
     }()
 }

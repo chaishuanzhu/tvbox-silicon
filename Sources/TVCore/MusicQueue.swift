@@ -114,14 +114,17 @@ public struct MusicQueue: Codable, Equatable, Sendable {
 
     /// "Previous" restarts the song once it has played a few seconds, as players do.
     public static let restartThreshold: Double = 3
+    /// Music Settings: Previous always goes to the song before, never restarts this one (#4895).
+    public static let previousAlwaysTrackKey = "musicPreviousAlwaysTrack"
 
     /// Whether "Previous" at `seconds` into the current item starts it again rather than going back one. A song restarts
     /// after `restartThreshold`; a book's chapter goes back to the chapter before (#3848): a chapter runs many minutes, and
     /// restarting it from the top lost the listener's place instead of turning back a chapter. On the first song with the
     /// whole queue repeating there is still one to go back to, the last (#3907).
-    public func restartsOnPrevious(at seconds: Double, repeat mode: MusicRepeatMode = .off) -> Bool {
+    /// `alwaysPrevious` (`previousAlwaysTrackKey`) goes back one from anywhere in a song too.
+    public func restartsOnPrevious(at seconds: Double, repeat mode: MusicRepeatMode = .off, alwaysPrevious: Bool = false) -> Bool {
         guard previousIndex(repeat: mode) != nil else { return true }
-        if current?.source != nil { return false }
+        if alwaysPrevious || current?.source != nil { return false }
         return seconds > Self.restartThreshold
     }
 
@@ -194,6 +197,48 @@ extension MusicQueue {
         if current == nil { return .stop }
         if mode == .one || mode == .all && tracks.count == 1 { return .replay }
         return nextIndex(repeat: mode).map(MusicSongEnd.play) ?? .stop
+    }
+}
+
+/// A song's place in Up Next (#7859): played before the one playing, playing, or still to come.
+public enum MusicQueueRowState: Equatable, Sendable {
+    case heard, current, upcoming
+}
+
+/// One row of Up Next: the song, its place in the queue (what `jump(to:)` takes) and how that place reads.
+public struct MusicQueueRow: Equatable, Identifiable, Sendable {
+    public let position: Int
+    public let track: MusicTrack
+    public let state: MusicQueueRowState
+    public var id: Int { position }
+}
+
+extension MusicQueue {
+    /// How the song at `position` reads in Up Next, or nil outside the queue.
+    public func state(at position: Int) -> MusicQueueRowState? {
+        guard tracks.indices.contains(position) else { return nil }
+        if position < index { return .heard }
+        return position == index ? .current : .upcoming
+    }
+
+    /// The queue in its playing order, each song with its place and state. `includingHeard` false gives only the songs
+    /// still to come, as Up Next listed songs before #7859. Reads the queue as it is: shuffle and repeat are untouched.
+    public func rows(includingHeard: Bool = true) -> [MusicQueueRow] {
+        tracks.indices.compactMap { position in
+            guard let state = state(at: position), includingHeard || state == .upcoming else { return nil }
+            return MusicQueueRow(position: position, track: tracks[position], state: state)
+        }
+    }
+
+    /// How many songs are still to come, Up Next's count.
+    public var upcomingCount: Int { tracks.isEmpty ? 0 : tracks.count - index - 1 }
+
+    /// What the Up Next panel lists (#7859): the whole queue, the songs already played above the one playing, so one
+    /// played before is a tap away instead of a trip back to its playlist. A song played on its own lists nothing, and
+    /// the panel says nothing is up next, as before; `listsLone` keeps a single item listed, as a listening source's
+    /// one chapter always was (#5448).
+    public func upNextRows(listsLone: Bool = false) -> [MusicQueueRow] {
+        tracks.count > 1 || listsLone ? rows() : []
     }
 }
 
@@ -275,27 +320,33 @@ public struct MusicHistoryEntry: Codable, Equatable, Identifiable, Sendable {
     }
 
     private func record(_ entry: MusicHistoryEntry) {
-        guard incognito.remembers else { return }
+        guard incognito.remembers(.of(entry.track?.source?.context)) else { return }
         history.removeAll { $0.id == entry.id }
         history.insert(entry, at: 0)
         if history.count > Self.historyLimit { history.removeLast(history.count - Self.historyLimit) }
         scheduleSave()
     }
 
+    /// The year's log on this device (`YearLogStore`): what leaves the history leaves it too.
+    @ObservationIgnored public var year: YearLogStore?
+
     public func remove(_ entry: MusicHistoryEntry) {
+        if let track = entry.track { year?.forget(track) }
         history.removeAll { $0.id == entry.id }
         scheduleSave()
     }
 
     /// Clears what the Music page lists as recent: the played entries and the Continue Playing card above them (#718).
     public func clearHistory() {
+        year?.forgetAll(.song)
         history = []
         resumePoint = nil
         scheduleSave()
     }
 
     public func saveResumePoint(_ point: MusicResumePoint?) {
-        guard incognito.remembers, point != resumePoint else { return }
+        // Clearing it follows what it would clear.
+        guard incognito.remembers(.of((point ?? resumePoint)?.queue.tracks.first?.source?.context)), point != resumePoint else { return }
         resumePoint = point
         scheduleSave()
     }

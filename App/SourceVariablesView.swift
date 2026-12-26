@@ -9,7 +9,11 @@ struct SourceVariablesView: View {
     @State private var variables: [SourceVariable] = []
     @State private var cookies: [SourceCookie] = []
     @State private var configs: [String] = []
+    /// The configs a subscription still answers from; the rest are a removed subscription's leftovers.
+    @State private var current: Set<String> = []
+    @State private var deleting: String?
     @State private var sent: [String: Int] = [:]
+    @State private var configCenterSubs: [(entry: SubscriptionEntry, document: Subscription)] = []
     @State private var error: String?
 
     var body: some View {
@@ -33,10 +37,48 @@ struct SourceVariablesView: View {
                 ForEach(configs, id: \.self) { config in
                     RouteLink { SubscriptionVariablesView(config: config) } label: {
                         SourceVariableRowLabel(symbol: "list.bullet.rectangle.fill", tint: .indigo, title: DriveAccess.title(config),
-                                               subtitle: L10n.text("%lld sent to sources", sent[config] ?? 0))
+                                               subtitle: current.contains(config)
+                                                   ? L10n.text("%lld sent to sources", sent[config] ?? 0)
+                                                   : L10n.text("Removed subscription") + " · " + L10n.text("%lld sent to sources", sent[config] ?? 0))
                     }
                     .sourceVariableRow()
                     .accessibilityIdentifier("sourceVariables.subscription")
+                    .contextMenu {
+                        if !current.contains(config) {
+                            // Apple TV deletes at once: a dialog over a pushed page there never goes away (tvOS 27).
+                            Button(role: .destructive) {
+                                #if os(tvOS)
+                                deleteAll(config)
+                                #else
+                                deleting = config
+                                #endif
+                            } label: {
+                                Label(L10n.text("Delete All Values"), menuIcon: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+            if !configCenterSubs.isEmpty {
+                SettingsGroup(title: L10n.text("Uses Source Config Center"),
+                              footer: L10n.text("JAR and CatPawOpen subscriptions don't read Source Variables or unified cloud drive sign-ins. Sign in through the source's own Config Center instead.")) {
+                    ForEach(configCenterSubs, id: \.entry.address) { item in
+                        if let center = SubscriptionAuthMode.configCenterSite(in: item.document.sites) {
+                            RouteLink { SiteView(site: center, origin: item.document.origin, jarURL: item.document.spiderURL) } label: {
+                                SourceVariableRowLabel(symbol: "gearshape", tint: .indigo, title: item.entry.title,
+                                                       subtitle: L10n.text("Source Config Center") + " · " + L10n.text("Open Config Center"))
+                            }
+                            .sourceVariableRow()
+                            .accessibilityIdentifier("sourceVariables.configCenter")
+                        } else {
+                            RouteLink { SitesView(only: item.entry.address) } label: {
+                                SourceVariableRowLabel(symbol: "gearshape", tint: .indigo, title: item.entry.title,
+                                                       subtitle: L10n.text("Source Config Center") + " · " + L10n.text("Open sources to use Config Center"))
+                            }
+                            .sourceVariableRow()
+                            .accessibilityIdentifier("sourceVariables.configCenter")
+                        }
+                    }
                 }
             }
             if let error { Label(error, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(Brand.rose) }
@@ -45,6 +87,27 @@ struct SourceVariablesView: View {
         .onReceive(NotificationCenter.default.publisher(for: SourceVariables.changed).receive(on: RunLoop.main)) { _ in Task { await reload() } }
         .onReceive(NotificationCenter.default.publisher(for: SourceCookies.changed).receive(on: RunLoop.main)) { _ in Task { await reload() } }
         .onReceive(NotificationCenter.default.publisher(for: DriveAccess.changed).receive(on: RunLoop.main)) { _ in Task { await reload() } }
+        #if !os(tvOS)
+        .confirmationDialog(L10n.text("Delete this removed subscription's variables, cookies and drive access answers?"),
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible) {
+            Button(L10n.text("Delete"), role: .destructive) {
+                if let config = deleting { deleteAll(config) }
+                deleting = nil
+            }
+            Button(L10n.text("Cancel"), role: .cancel) { deleting = nil }
+        }
+        #endif
+    }
+
+    /// A removed subscription's leftovers, all at once: its variables, its cookies and its drive answers.
+    private func deleteAll(_ config: String) {
+        SourceVariables.forget(configs: [config])
+        SourceCookies.forget(configs: [config])
+        Task {
+            await DriveAccess.shared.revoke(configs: [config])
+            await reload()
+        }
     }
 
     /// The subscriptions whose sources read `ENV` now, and any the viewer answered for or gave values or cookies to before.
@@ -57,12 +120,28 @@ struct SourceVariablesView: View {
                 if !found.contains(config) { found.append(config) }
             }
         }
+        // Every subscription still in the list, enabled or not, keeps its row unmarked.
+        var live = Set(found).union(store.subscriptions.map(\.address))
+        for (address, document) in store.documents {
+            live.insert(address)
+            live.insert(document.origin.absoluteString)
+            for site in document.sites { live.insert(site.origin(or: document.origin).absoluteString) }
+        }
         for grant in await DriveAccess.shared.grants() where !found.contains(grant.config) { found.append(grant.config) }
         for case let config? in variables.map(\.config) + cookies.map(\.config) where !found.contains(config) { found.append(config) }
         var counts: [String: Int] = [:]
         for config in found { counts[config] = await DriveAccess.shared.entries(config: config).filter(\.sent).count }
         configs = found
+        current = live
         sent = counts
+        let listed = Set(found)
+        configCenterSubs = store.subscriptions.compactMap { entry in
+            guard let document = store.documents[entry.address],
+                  SubscriptionAuthMode.mode(for: document.sites) == .configCenter,
+                  !listed.contains(entry.address),
+                  !listed.contains(document.origin.absoluteString) else { return nil }
+            return (entry: entry, document: document)
+        }
     }
 }
 
@@ -257,13 +336,20 @@ struct SourceVariableEditor: View {
         }
     }
 
+    private var savedValue: String {
+        // Renaming an existing variable should not silently reinterpret an unchanged credential.
+        if let original, value == original.value { return value }
+        return SourceVariables.cleanValue(value, forKey: key.trimmingCharacters(in: .whitespaces))
+    }
+
     private var canSave: Bool {
-        !key.trimmingCharacters(in: .whitespaces).isEmpty && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !key.trimmingCharacters(in: .whitespaces).isEmpty && !savedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func save() {
         let key = key.trimmingCharacters(in: .whitespaces)
-        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = savedValue
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard SourceVariables.isValidKey(key) else {
             error = L10n.text("A name can use letters, digits, _, - and ., up to 64 of them.")
             return

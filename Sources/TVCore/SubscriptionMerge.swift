@@ -46,6 +46,39 @@ extension Site {
 }
 
 extension Subscription {
+    /// The source a watched title came from. History keeps the subscription address of the device
+    /// that played it (#2064): another device can reach the same subscription at another address,
+    /// and a refresh can redirect this one (#8399). The exact address and key win; otherwise the
+    /// one source with that key and name, so Continue Playing still opens the saved episode
+    /// instead of searching the title again (#9821). The key alone isn't enough: unrelated
+    /// subscriptions reuse keys, and the video's ID would then be asked of the wrong source.
+    public func site(forHistory context: PlaybackHistoryContext) -> Site? {
+        if let exact = sites.first(where: { $0.origin(or: origin) == context.origin && $0.sourceKey == context.sourceKey }) {
+            return exact
+        }
+        let same = sites.filter { $0.sourceKey == context.sourceKey && ($0.name == context.sourceName || $0.ownName == context.sourceName) }
+        return same.count == 1 ? same[0] : nil
+    }
+
+    /// How many sources have each key and name (`historySource`), for asking `site(forHistory:)`'s question of a whole
+    /// history without going through every source for each line.
+    public var sourcesByKeyAndName: [String: Int] {
+        var counts: [String: Int] = [:]
+        for site in sites {
+            for name in Set([site.name, site.ownName ?? site.name]) { counts[Self.historySource(key: site.sourceKey, name: name), default: 0] += 1 }
+        }
+        return counts
+    }
+    public static func historySource(key: String, name: String) -> String { key + "\n" + name }
+
+    /// This subscription with its sources and/or live playlists held out of the merge
+    /// (#5790), origin and raw kept so provenance and spider resolution are unchanged.
+    public func filtered(sites: Bool, live: Bool) -> Subscription {
+        if sites && live { return self }
+        return Subscription(origin: origin, importedAt: importedAt,
+                            sites: sites ? self.sites : [], lives: live ? lives : [], raw: raw)
+    }
+
     /// Several subscriptions shown as one, in the order given.
     ///
     /// Each source keeps its own subscription (`provenance`), so it resolves and runs as it did
@@ -123,11 +156,18 @@ public struct SubscriptionEntry: Codable, Hashable, Identifiable, Sendable {
     /// The user's own note on this subscription, shown beside its name so several
     /// subscriptions can be told apart. Empty when unset.
     public var note: String
+    /// Whether this subscription's sources / live playlists join the merge (#5790): one
+    /// subscription can lend only its live playlists, or only its sources. Both on unless
+    /// switched off; entries saved before these existed decode as on.
+    public var sitesEnabled: Bool = true
+    public var liveEnabled: Bool = true
     public var id: String { address }
-    public init(address: String, name: String = "", enabled: Bool = true, note: String = "") {
+    public init(address: String, name: String = "", enabled: Bool = true, note: String = "",
+                sitesEnabled: Bool = true, liveEnabled: Bool = true) {
         self.address = address; self.name = name; self.enabled = enabled; self.note = note
+        self.sitesEnabled = sitesEnabled; self.liveEnabled = liveEnabled
     }
-    private enum CodingKeys: String, CodingKey { case address, name, enabled, note }
+    private enum CodingKeys: String, CodingKey { case address, name, enabled, note, sitesEnabled, liveEnabled }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -136,6 +176,8 @@ public struct SubscriptionEntry: Codable, Hashable, Identifiable, Sendable {
         enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         // Entries saved before notes existed have no key; they must still load.
         note = try values.decodeIfPresent(String.self, forKey: .note) ?? ""
+        sitesEnabled = try values.decodeIfPresent(Bool.self, forKey: .sitesEnabled) ?? true
+        liveEnabled = try values.decodeIfPresent(Bool.self, forKey: .liveEnabled) ?? true
     }
     /// Its name, else where it lives and its file: many subscriptions share a host such as
     /// raw.githubusercontent.com, so a GitHub address reads as its repository. A Telegram channel reads as its @handle.
@@ -151,6 +193,16 @@ public struct SubscriptionEntry: Codable, Hashable, Identifiable, Sendable {
             : host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
         return parts.last.map { place + " · " + $0 } ?? place
     }
+    /// A refresh can redirect the same address to a new origin (#8399). Return the origin whose saved
+    /// state should follow this copy, unless another subscription still uses it.
+    public func replaceCopy(with value: Subscription, in documents: inout [String: Subscription], previousOrigin: URL? = nil) -> URL? {
+        let old = previousOrigin ?? documents[address]?.origin
+        documents[address] = value
+        guard let old, old.absoluteString != value.origin.absoluteString,
+              !documents.values.contains(where: { $0.origin.absoluteString == old.absoluteString }) else { return nil }
+        return old
+    }
+
     /// The file name its last good copy is kept under.
     public var cacheName: String { PluginChecksum.sha256(Data(address.utf8)) + ".json" }
 }
@@ -205,7 +257,7 @@ extension Subscription {
 extension HTTPClient {
     /// `fresh`: the viewer added the address by hand, so it reads what the address holds now, and a lone spider's script
     /// becomes the one its source runs. Adding a script again is how people get its new version (#1431).
-    public func subscriptionImport(_ address: URL, fresh: Bool = false) async throws -> SubscriptionImport {
+    public func subscriptionImport(_ address: URL, fresh: Bool = false, staging: ImportScript? = nil) async throws -> SubscriptionImport {
         let (url, headers) = Subscription.headerSuffix(address)
         // A public Telegram channel's address is a subscription of its own; its page is not fetched as one.
         if let channel = TelegramSource.channel(url) { return .subscription(TelegramSource.subscription(channel, origin: url)) }
@@ -217,6 +269,8 @@ extension HTTPClient {
         let (data, finalURL) = try await get(url, headers: ["User-Agent": Self.subscriptionUserAgent].merging(headers) { $1 },
                                              fresh: fresh, limit: Self.subscriptionLimit)
         if let bundle = CatPawOpen.bundle(data, at: finalURL) { return .subscription(try await CatPawOpen.subscription(bundle: bundle, origin: finalURL, http: self)) }
+        // A script marked as a feed: it answers with articles, for the RSS section (`FeedScript`).
+        if let feed = try await FeedScript.read(data, origin: finalURL, http: self) { return .feed(finalURL, feed) }
         if let count = MangaSources.listedCount(data) { return .comicSources(count) }
         if let sources = NovelSource.list(from: data) { return .novelSources(sources.count, data) }
         if let pages = NovelSourceIndex.pages(from: data) { return .novelIndex(try await NovelSourceIndex.offers(pages: pages, http: self)) }
@@ -231,7 +285,10 @@ extension HTTPClient {
         if !offers.isEmpty { return .novelIndex(offers) }
         do {
             let subscription = try await Subscription.parse(data, origin: finalURL, headers: headers).sniffingScripts(http: self)
-            if fresh, subscription.isSingleSpider { await PluginDownloads.shared.store(data, for: finalURL) }
+            if fresh, subscription.isSingleSpider {
+                if let staging { await staging.stage(data, for: finalURL) }
+                else { await PluginDownloads.shared.store(data, for: finalURL) }
+            }
             return .subscription(subscription)
         }
         catch {

@@ -10,6 +10,19 @@ import TVCore
     static let shared = MangaStore()
 
     private(set) var sources: [MangaInstalledSource] = MangaSources.shared.installed
+    /// Sources the viewer hid (#7182): still installed and listed under Comic Sources, but left out of
+    /// searching and browsing until shown again. The open profile's, as its sources are.
+    private(set) var hiddenSourceKeys: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "manga.hiddenSources") ?? [])
+    /// The sources searching and browsing ask: the installed ones not hidden.
+    var visibleSources: [MangaInstalledSource] { sources.filter { !hiddenSourceKeys.contains($0.key) } }
+    func setHidden(_ hidden: Bool, _ keys: [String]) {
+        if hidden { hiddenSourceKeys.formUnion(keys) } else { hiddenSourceKeys.subtract(keys) }
+        profileDefaults.set(Array(hiddenSourceKeys).sorted(), forKey: "manga.hiddenSources")
+        if let selectedSource, hiddenSourceKeys.contains(selectedSource) {
+            self.selectedSource = visibleSources.first?.key
+        }
+    }
+    private(set) var cloudLibraries = CloudComicLibraries()
     private(set) var repositories: [URL] = MangaSources.shared.repositories
     /// Where the open profile keeps its comics; the main profile's until the store opens another (`open`).
     @ObservationIgnored private(set) var storage = MangaProfileStorage.main
@@ -19,12 +32,15 @@ import TVCore
     /// JSON files).
     @ObservationIgnored private var shelfStore = MangaShelfStore(database: MangaProfileStorage.main.database, legacyRoot: MangaProfileStorage.main.root)
     /// Bumps when another profile opens, so a check for new chapters begun in the last one doesn't save into this one.
-    @ObservationIgnored private var generation = 0
-    private(set) var favorites: [MangaLibrary.Favorite] = []
+    private(set) var generation = 0
+    @ObservationIgnored private var updateTask: Task<Void, Never>?
+    private(set) var favorites: [MangaLibrary.Favorite] = [] { didSet { favoriteIDs = Set(favorites.map(\.id)) } }
+    /// Every cover on a source's page asks whether it is saved.
+    private(set) var favoriteIDs: Set<String> = []
     private(set) var history: [MangaLibrary.Progress] = []
     /// New chapters of the favorites (#1105).
     private(set) var updates = MangaUpdates()
-    private var checkingUpdates = false
+    private(set) var checkingUpdates = false
     /// Shown on the page that started it: a message from a source (UI.showMessage).
     var notice: String?
     /// Until when a site makes requests wait (拷贝漫画's "too many requests").
@@ -34,7 +50,19 @@ import TVCore
         didSet { profileDefaults.set(selectedSource, forKey: "manga.source") }
     }
     var readerMode: MangaReaderMode {
-        didSet { UserDefaults.standard.set(readerMode.rawValue, forKey: "manga.readerMode") }
+        didSet {
+            UserDefaults.standard.set(readerMode.rawValue, forKey: "manga.readerMode")
+            if readerMode.paged { scrollsRightToLeft = readerMode == .rightToLeft }
+        }
+    }
+    /// Which way Horizontal Scroll runs: as the pages last turned, so a reader of Japanese comics keeps their direction.
+    var scrollsRightToLeft: Bool {
+        didSet { UserDefaults.standard.set(scrollsRightToLeft, forKey: "manga.scrollsRightToLeft") }
+    }
+    /// How a paged screen turns: the slide the reader already had, UIKit's paper curl, or an overlay (#8408). Kept
+    /// across comics and launches; the vertical reader keeps its own scrolling whatever this says.
+    var turnStyle: MangaTurnStyle {
+        didSet { UserDefaults.standard.set(turnStyle.rawValue, forKey: "manga.turnStyle") }
     }
     var autoAdvancePagesPerMinute = MangaStore.initialAutoAdvancePagesPerMinute {
         didSet { UserDefaults.standard.set(autoAdvancePagesPerMinute, forKey: "manga.autoAdvancePagesPerMinute") }
@@ -55,6 +83,10 @@ import TVCore
     /// Pages lose their blank paper margins, so the picture fills the screen.
     var trimsMargins = UserDefaults.standard.object(forKey: "manga.trimMargins") as? Bool ?? true {
         didSet { UserDefaults.standard.set(trimsMargins, forKey: "manga.trimMargins") }
+    }
+    /// Whether the comic reader shows the Translate Page button in its top bar (#8622).
+    var showsTranslateButton = UserDefaults.standard.object(forKey: "manga.showsTranslateButton") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showsTranslateButton, forKey: "manga.showsTranslateButton") }
     }
 
     /// Screen brightness for comic pages, 0.5 (dimmer) to 2.0 (brighter), 1.0 unchanged. Applied as a colour
@@ -87,6 +119,11 @@ import TVCore
     var prefetchAhead = min(12, max(0, UserDefaults.standard.object(forKey: "manga.prefetchAhead") as? Int ?? 0)) {
         didSet { UserDefaults.standard.set(prefetchAhead, forKey: "manga.prefetchAhead") }
     }
+    /// Whether opening a chapter also queues the next one in the chapter cache (#6366), so reading on doesn't
+    /// wait for the source. Off by default: it spends data and storage on a chapter that may not be read.
+    var precacheNextChapter = UserDefaults.standard.object(forKey: "manga.precacheNextChapter") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(precacheNextChapter, forKey: "manga.precacheNextChapter") }
+    }
     /// Comics whose reading direction differs from the default, by comic: the profile's, since it names what it reads.
     private var modes: [String: String] = UserDefaults.standard.dictionary(forKey: "manga.readerModes") as? [String: String] ?? [:]
 
@@ -105,12 +142,16 @@ import TVCore
     private init() {
         selectedSource = UserDefaults.standard.string(forKey: "manga.source")
         #if os(tvOS)
-        readerMode = MangaReaderMode(rawValue: UserDefaults.standard.string(forKey: "manga.readerMode") ?? "") ?? .rightToLeft
+        let mode = MangaReaderMode(rawValue: UserDefaults.standard.string(forKey: "manga.readerMode") ?? "") ?? .rightToLeft
         #else
-        readerMode = MangaReaderMode(rawValue: UserDefaults.standard.string(forKey: "manga.readerMode") ?? "") ?? .vertical
+        let mode = MangaReaderMode(rawValue: UserDefaults.standard.string(forKey: "manga.readerMode") ?? "") ?? .vertical
         #endif
+        readerMode = mode
+        scrollsRightToLeft = UserDefaults.standard.object(forKey: "manga.scrollsRightToLeft") as? Bool ?? (mode == .rightToLeft)
+        turnStyle = MangaTurnStyle(rawValue: UserDefaults.standard.string(forKey: "manga.turnStyle") ?? "") ?? .slide
         let shelf = shelfStore.load()
         favorites = shelf.favorites; history = shelf.history; bookmarks = shelf.bookmarks; readChapters = shelf.read; updates = shelf.updates
+        favoriteIDs = Set(shelf.favorites.map(\.id))
         NotificationCenter.default.addObserver(forName: MangaRuntime.throttleNotification, object: nil, queue: .main) { note in
             let seconds = note.userInfo?["seconds"] as? Double ?? 0
             MainActor.assumeIsolated { MangaStore.shared.throttledUntil = Date().addingTimeInterval(seconds) }
@@ -126,7 +167,7 @@ import TVCore
         if selectedSource == nil || !sources.contains(where: { $0.key == selectedSource }) { selectedSource = sources.first?.key }
     }
 
-    var currentSource: MangaInstalledSource? { sources.first { $0.key == selectedSource } ?? sources.first }
+    var currentSource: MangaInstalledSource? { visibleSources.first { $0.key == selectedSource } ?? visibleSources.first }
 
     // MARK: Profiles (#7714, #7700)
 
@@ -136,7 +177,11 @@ import TVCore
         guard next != storage else { return }
         storage = next
         profileDefaults = defaults
+        cloudLibraries = CloudComicLibraries(defaults: defaults)
+        updateTask?.cancel()
+        updateTask = nil
         generation += 1
+        MangaGridKept.shared.invalidate()
         checkingUpdates = false
         notice = nil
         shelfStore = MangaShelfStore(database: next.database, legacyRoot: next.root)
@@ -144,6 +189,7 @@ import TVCore
         favorites = shelf.favorites; history = shelf.history; bookmarks = shelf.bookmarks; readChapters = shelf.read; updates = shelf.updates
         modes = defaults.dictionary(forKey: "manga.readerModes") as? [String: String] ?? [:]
         MangaSources.shared.open(root: next.root)
+        hiddenSourceKeys = Set(defaults.stringArray(forKey: "manga.hiddenSources") ?? [])
         selectedSource = defaults.string(forKey: "manga.source")
         reloadSources()
         Diagnostics.shared.record(.info, "manga", "opened profile comics sources=\(sources.count) favorites=\(favorites.count) history=\(history.count)")
@@ -163,13 +209,13 @@ import TVCore
     /// A backup's comics into a profile: its shelf with `.comics` picked, its sources with `.comicSources`. The open
     /// profile's through this store, so they show at once (and the main profile's go up to iCloud).
     func restore(_ comics: ProfileComics, into other: MangaProfileStorage, mode: BackupMode, parts: Set<BackupPart>,
-                 report: inout BackupReport) async {
+                 report: inout BackupReport, progress: RestoreProgress? = nil, after earlier: Int = 0) async {
         if parts.contains(.comics) {
             if other == storage { restoreShelf(favorites: comics.favorites, history: comics.history, mode: mode) }
             else { MangaProfileLibrary(other).restoreShelf(comics, mode: mode) }
         }
         if parts.contains(.comicSources) {
-            await BackupSources.restoreComics(comics, into: sources(of: other), mode: mode, report: &report)
+            await BackupSources.restoreComics(comics, into: sources(of: other), mode: mode, report: &report, progress: progress, after: earlier)
             if other == storage { reloadSources() }
         }
     }
@@ -189,7 +235,7 @@ import TVCore
 
     // MARK: Shelf
 
-    func isFavorite(_ comic: MangaComic) -> Bool { favorites.contains { $0.id == comic.identity } }
+    func isFavorite(_ comic: MangaComic) -> Bool { favoriteIDs.contains(comic.identity) }
     func toggleFavorite(_ comic: MangaComic) {
         if isFavorite(comic) { favorites.removeAll { $0.id == comic.identity } }
         else { favorites.insert(MangaLibrary.Favorite(comic: comic), at: 0) }
@@ -200,7 +246,10 @@ import TVCore
     func progress(_ comic: MangaComic) -> MangaLibrary.Progress? { history.first { $0.id == comic.identity } }
     func record(_ progress: MangaLibrary.Progress) {
         // Incognito (#3021): where reading stopped isn't kept, and the comic doesn't join Continue Reading.
-        guard Incognito.remembers else { return }
+        guard Incognito.remembers(.manga) else { return }
+        // A Komga server keeps the page too, so its other readers resume there.
+        MangaRuntime.shared.reportProgress(progress.comic.sourceKey, chapter: progress.chapterID,
+                                           page: progress.page, pageCount: progress.pageCount)
         history.removeAll { $0.id == progress.id }
         history.insert(progress, at: 0)
         if history.count > MangaLibrary.historyLimit {
@@ -216,10 +265,12 @@ import TVCore
             NotificationCenter.default.post(name: Self.favoritesChanged, object: nil)
         }
         NotificationCenter.default.post(name: Self.historyChanged, object: nil)
+        ReadingReporter.shared.read(.init(progress.comic), part: progress.chapterID ?? "", chapter: progress.chapterIndex, of: progress.chapterCount)
         // The reader lists the chapters: what came out is seen.
         saw(progress.chapterCount, of: progress.comic)
     }
     func forget(_ progress: MangaLibrary.Progress) {
+        YearLogStore.shared.forget(ReadingCommunity.Book(progress.comic))
         history.removeAll { $0.id == progress.id }
         shelfStore.save(history: history)
         NotificationCenter.default.post(name: Self.historyChanged, object: nil)
@@ -227,6 +278,7 @@ import TVCore
         if readChapters.forget(progress.id) { shelfStore.save(read: readChapters) }
     }
     func clearHistory() {
+        YearLogStore.shared.forgetAll(.comic)
         history = []
         shelfStore.save(history: history)
         NotificationCenter.default.post(name: Self.historyChanged, object: nil)
@@ -303,14 +355,15 @@ import TVCore
     /// Mark as Read Up to Here (#3720): `chapter` and those before it in `list` (its group, in reading order). Continue
     /// then goes on after it, unless reading had already got further: and a comic read elsewhere joins Continue Reading,
     /// which also keeps the marks from going with comics that are neither there nor favorites.
-    func markChaptersRead(upTo chapter: MangaChapter, in list: [MangaChapter], chapters: [MangaChapter], of comic: MangaComic) {
+    func markChaptersRead(upTo chapter: MangaChapter, in list: [MangaChapter], chapters: [MangaChapter], groupEnds: [Int], of comic: MangaComic) {
         if readChapters.mark(upTo: chapter.id, in: list.map(\.id), of: comic.identity) { shelfStore.save(read: readChapters) }
         guard let marked = chapters.firstIndex(of: chapter) else { return }
         let current = progress(comic).flatMap { progress in chapters.firstIndex { $0.id == progress.chapterID } }
         let next = marked + 1
         guard next < chapters.count, current.map({ $0 <= marked }) ?? true else { return }
         record(MangaLibrary.Progress(comic: comic, chapterID: chapters[next].id, chapterTitle: chapters[next].title, chapterIndex: next,
-                                     chapterCount: chapters.count, page: 0, pageCount: 0))
+                                     chapterCount: chapters.count, page: 0, pageCount: 0,
+                                     chaptersLeft: MangaLibrary.Progress.chaptersLeft(after: next, groupEnds: groupEnds)))
     }
 
     // MARK: Bookmarked chapters (#3721)
@@ -345,6 +398,11 @@ import TVCore
 
     /// Chapters a favorite gained since the viewer last saw its list.
     func newChapters(_ comic: MangaComic) -> Int { updates.newChapters(comic.identity) }
+    #if DEBUG
+    func qaNewChapters(_ count: Int, total: Int, of comic: MangaComic) {
+        updates.found(total - count, for: comic.identity); updates.found(total, for: comic.identity)
+    }
+    #endif
 
     /// The favorites, those with new chapters first.
     var favoritesByUpdates: [MangaLibrary.Favorite] {
@@ -359,10 +417,21 @@ import TVCore
         shelfStore.save(updates: updates)
     }
 
+    /// The same check for `ShelfNotifications`, waited for, and stopped when the caller is.
+    func checkUpdatesForAlerts(grew: @escaping (MangaComic, _ newChapters: Int, _ count: Int) -> Void) async {
+        guard !checkingUpdates else { return }
+        checkUpdates(grew: grew)
+        guard checkingUpdates, let task = updateTask else { return }
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
     /// Asks each favorite's source for its chapters, one comic after another, at most every six hours. Started when
     /// the Manga page shows; it carries on if the viewer leaves, so a check that began isn't wasted.
-    func checkUpdates() {
-        guard !checkingUpdates, updates.due(), !favorites.isEmpty else { return }
+    /// `force`: the viewer asked (the Favorites page's refresh), so the six-hour wait doesn't apply and
+    /// every favorite is asked, not one rotating batch of forty.
+    /// `grew` hears of each comic with chapters neither the last check nor the viewer had seen.
+    func checkUpdates(force: Bool = false, grew: @escaping (MangaComic, _ newChapters: Int, _ count: Int) -> Void = { _, _, _ in }) {
+        guard !checkingUpdates, force || updates.due(), !favorites.isEmpty else { return }
         if let throttledUntil, throttledUntil > Date() { return }
         checkingUpdates = true
         let installed = Set(sources.map(\.key))
@@ -370,18 +439,29 @@ import TVCore
         // Rotate through the favorites 40 at a time: always taking the first 40 (newest first)
         // meant older favorites were never checked for new chapters at all.
         let start = all.isEmpty ? 0 : (updates.nextCheck ?? 0) % all.count
-        let comics = (0..<min(40, all.count)).map { all[(start + $0) % all.count] }
+        let comics = force ? all : (0..<min(40, all.count)).map { all[(start + $0) % all.count] }
         let started = generation
-        Task(priority: .utility) {
-            var answered = 0
-            for comic in comics {
-                guard let details = try? await MangaRuntime.shared.details(comic.sourceKey, id: comic.id, fresh: true) else { continue }
-                // Another profile opened meanwhile: what was found is the last one's, which its next check finds again.
-                guard generation == started else { return }
-                answered += 1
-                updates.found(details.chapters.count, for: comic.identity)
+        updateTask = Task(priority: .utility) {
+            var asked = 0
+            let answered = await MangaUpdates.check(comics, current: { generation == started }) { comic in
+                asked += 1
+                return try await MangaRuntime.shared.onlineDetails(comic.sourceKey, id: comic.id, fresh: true).chapters.count
+            } found: { comic, count in
+                // Chapters beyond both what the last check found and what the viewer has seen
+                // are new since then (#8139); a first count is not news (`MangaUpdates.found`).
+                let known = max(updates.latest[comic.identity] ?? 0, updates.seen[comic.identity] ?? 0)
+                let seen = updates.seen[comic.identity]
+                updates.found(count, for: comic.identity)
+                if let seen, count > known { grew(comic, count - seen, count) }
             }
             guard generation == started else { return }
+            if Task.isCancelled {
+                // A background check the system cut short: what it found stays, and the next goes on from there.
+                updates.nextCheck = start + max(0, asked - 1)
+                shelfStore.save(updates: updates)
+                checkingUpdates = false
+                return
+            }
             // A round where nothing answered (offline, sources down) is not a check: recording it
             // suppressed the retry for six hours.
             if answered > 0 {
@@ -396,12 +476,16 @@ import TVCore
 
     // MARK: Sources
 
-    func install(_ address: URL) async throws {
-        try await MangaSources.shared.install(from: address)
+    func install(_ address: URL, profile: URL? = nil) async throws {
+        try await MangaSources.shared.install(from: address, profile: profile)
         reloadSources()
     }
-    func remove(_ key: String) async {
-        await MangaSources.shared.remove(key)
+    func install(_ entry: MangaRepositoryEntry, profile: URL? = nil) async throws {
+        try await MangaSources.shared.install(from: entry.address, entry: entry, profile: profile)
+        reloadSources()
+    }
+    func remove(_ key: String, profile: URL? = nil) async {
+        await MangaSources.shared.remove(key, profile: profile)
         reloadSources()
     }
     func addRepository(_ url: URL, name: String? = nil) { MangaSources.shared.addRepository(url, name: name); reloadSources() }
@@ -412,26 +496,36 @@ import TVCore
 enum MangaReaderMode: String, CaseIterable, Identifiable {
     /// Pages one under another, scrolled continuously (webtoons, and most Chinese comics).
     case vertical
+    /// Pages side by side, scrolled continuously (#5322), the way the paged reader last turned.
+    case horizontal
     /// One page at a time, turned to the right (Western comics, manhua).
     case leftToRight
     /// One page at a time, turned to the left (Japanese manga).
     case rightToLeft
+    /// A page whole, then its panels one by one.
+    case panels
     var id: String { rawValue }
     var title: String {
         switch self {
         case .vertical: L10n.text("Vertical Scroll")
+        case .horizontal: L10n.text("Horizontal Scroll")
         case .leftToRight: L10n.text("Left to Right")
         case .rightToLeft: L10n.text("Right to Left")
+        case .panels: L10n.text("Panel by Panel")
         }
     }
     var symbol: String {
         switch self {
         case .vertical: "arrow.down.to.line.compact"
+        case .horizontal: "arrow.left.and.right"
         case .leftToRight: "arrow.right.to.line.compact"
         case .rightToLeft: "arrow.left.to.line.compact"
+        case .panels: "square.grid.2x2"
         }
     }
-    var paged: Bool { self != .vertical }
+    var paged: Bool { self == .leftToRight || self == .rightToLeft }
+    /// Shows a page at a time, so the pages around it are decoded ahead.
+    var singlePage: Bool { paged || self == .panels }
 }
 
 /// Covers from a source, requested as the source asks (MangaImages), decoded once and kept in memory.
@@ -454,13 +548,7 @@ struct MangaCover: View {
         #if os(tvOS)
         // One image cropped to the frame and never clipped, as PosterImage draws Watch Now's and Discover's covers: the
         // card button lifts the first image in its label and draws the glass rim around it. A clipped stack never grew.
-        GeometryReader { proxy in
-            Image(decorative: PosterImage.cover(image, proxy.size), scale: 1).resizable()
-                .overlay {
-                    if image == nil { Image(systemName: failed ? "photo" : "book.closed").font(.title2).foregroundStyle(.white.opacity(0.5)) }
-                }
-                .preference(key: CardCoverHeightKey.self, value: proxy.size.height)
-        }
+        TVCoverImage(image: image, symbol: failed ? "photo" : "book.closed")
         .task(id: key) { await load() }
         #else
         ZStack {
@@ -481,6 +569,9 @@ struct MangaCover: View {
             image = nil; failed = false
             guard !url.isEmpty else { failed = true; return }
             do {
+                // Titles show before cover headers are ready, but this cover's first uncached request
+                // waits for its source's preparation, so no placeholder is fetched or cached ahead of
+                // the address the source rewrites it to.
                 let data = try await MangaImages.shared.data(source: source, url: url, kind: .cover)
                 let decoded = await Task.detached(priority: .userInitiated) { MangaImages.bitmap(data, width: 480) }.value
                 guard !Task.isCancelled else { return }
@@ -489,11 +580,36 @@ struct MangaCover: View {
     }
 }
 
+extension MangaCover {
+    /// The cover as the lists show it, kept after the first time; nil when it can't be had.
+    static func image(source: String, url: String) async -> CGImage? {
+        let key = source + "\n" + url
+        if let cached = MangaCoverCache.shared.image(key) { return cached }
+        guard !url.isEmpty, let data = try? await MangaImages.shared.data(source: source, url: url, kind: .cover) else { return nil }
+        guard let decoded = await Task.detached(priority: .userInitiated, operation: { MangaImages.bitmap(data, width: 480) }).value else { return nil }
+        MangaCoverCache.shared.store(decoded, key)
+        return decoded
+    }
+    /// The cover for a large place, not kept.
+    static func sharp(source: String, url: String, width: CGFloat) async -> CGImage? {
+        guard !url.isEmpty, let data = try? await MangaImages.shared.data(source: source, url: url, kind: .cover) else { return nil }
+        return await MangaDecodeGate.shared.decode(foreground: true) { MangaImages.bitmap(data, width: width) }
+    }
+}
+
 /// A cover with its title under it, for grids and shelves.
 struct MangaCard: View {
     let comic: MangaComic
     var caption: String? = nil
     var showsSource = false
+    /// New chapters since the viewer last looked, badged on the cover's corner: the "%d new" caption
+    /// under the title is easy to walk past on a shelf of covers.
+    var newChapters = 0
+    /// Chapters left after the one being read (#10023), badged on the opposite corner from `newChapters`,
+    /// so a cover can say both. Zero where no progress is known.
+    var remainingChapters = 0
+    /// A cover met while browsing says it is in the library already.
+    var marksSaved = false
     var body: some View {
         #if os(tvOS)
         // Watch Now's and Discover's card (WatchNowTVCover): a 2:3 cover the focus lift grows, and one line of title and
@@ -502,18 +618,23 @@ struct MangaCard: View {
         VStack(spacing: 5) {
             Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit)
                 .overlay { MangaCover(source: comic.sourceKey, url: comic.cover) }
-            VStack(spacing: 0) {
-                Text(comic.title).font(.system(size: 26))
-                Text(detail.isEmpty ? " " : detail).font(.system(size: 22, weight: .medium)).foregroundStyle(.white.opacity(0.5))
-            }
-            .lineLimit(1).cardCaption()
+                .coverOverlay(alignment: .topTrailing) { trailingBadge }
+                .coverOverlay(alignment: .topLeading) { if newChapters > 0 { MangaRibbon() } }
+            TVCoverCaption(title: comic.title, detail: detail)
         }
         .accessibilityElement(children: .combine)
+        // The badges are painted into the cover, so their counts are said here.
+        .accessibilityValue([remainingChapters > 0 ? L10n.text("%d chapters left", remainingChapters) : nil,
+                             newChapters > 0 ? L10n.text("%d new", newChapters) : nil]
+            .compactMap { $0 }.joined(separator: ", "))
         #else
         VStack(alignment: .leading, spacing: 8) {
             Color.clear.aspectRatio(3.0 / 4.0, contentMode: .fit)
                 .overlay { MangaCover(source: comic.sourceKey, url: comic.cover) }
+                .overlay(alignment: .topLeading) { if newChapters > 0 { MangaRibbon() } }
                 .posterClip(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(alignment: .topTrailing) { trailingBadge }
+                .zoomCover(cornerRadius: 10)
             VStack(alignment: .leading, spacing: 2) {
                 Text(comic.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
@@ -527,16 +648,61 @@ struct MangaCard: View {
     }
 }
 
+extension MangaCard {
+    @ViewBuilder private var remainingBadge: some View {
+        if remainingChapters > 0 {
+            Text(L10n.text("%d chapters left", remainingChapters))
+                .font(.caption2.weight(.bold)).foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(.black.opacity(0.65), in: Capsule())
+                .padding(6)
+                .accessibilityLabel(L10n.text("%d chapters left", remainingChapters))
+        }
+    }
+
+    /// Chapters left when that is known, else that the comic is saved.
+    @ViewBuilder private var trailingBadge: some View {
+        if remainingChapters > 0 { remainingBadge } else if marksSaved, MangaStore.shared.isFavorite(comic) { MangaSavedMark() }
+    }
+}
+
 /// Opens a comic's page.
 struct MangaComicLink: View {
     let comic: MangaComic
     var caption: String? = nil
     var showsSource = false
+    var newChapters = 0
+    var remainingChapters = 0
+    /// Off among the favorites themselves.
+    var marksSaved = true
     var body: some View {
-        RouteLink { MangaDetailView(comic: comic) } label: { MangaCard(comic: comic, caption: caption, showsSource: showsSource) }
+        RouteLink { MangaDetailView(comic: comic) } label: {
+            MangaCard(comic: comic, caption: caption, showsSource: showsSource, newChapters: newChapters,
+                      remainingChapters: remainingChapters, marksSaved: marksSaved)
+        }
             .cardButton()
     }
 }
+
+#if os(tvOS)
+/// The words under a comic's or a book's cover on Apple TV: up to two lines of title, so a series' ending shows, then a
+/// line of detail right under it. Always as tall as two lines, so every row of covers keeps its baseline.
+struct TVCoverCaption: View {
+    let title: String
+    let detail: String
+    var quiet: Color = .white.opacity(0.6)
+    var body: some View {
+        VStack(spacing: 2) {
+            Text(title).font(.system(size: 26)).lineLimit(2)
+            Text(detail.isEmpty ? " " : detail).font(.system(size: 22, weight: .medium)).foregroundStyle(quiet).lineLimit(1)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity, minHeight: 94, maxHeight: 94, alignment: .top)
+        .cardCaption()
+    }
+}
+#endif
 
 enum MangaLayout {
     #if os(tvOS)
@@ -558,6 +724,10 @@ struct MangaShelfRow<Content: View>: View {
     let comics: [MangaComic]
     var captions: [String: String] = [:]
     var showsSource = false
+    /// New-chapter counts by comic identity, badged on the covers (the Favorites shelf).
+    var newChapters: [String: Int] = [:]
+    /// Chapters left by comic identity, badged as well (#10023).
+    var remainingChapters: [String: Int] = [:]
     var route: Route? = nil
     let link: (MangaComic) -> Content
     @Environment(\.openRoute) private var openRoute
@@ -572,7 +742,7 @@ struct MangaShelfRow<Content: View>: View {
         #if os(tvOS)
         // Watch Now's rail: its heading, covers that lift, and See All waiting at the start of the row.
         WatchNowTVRail(title: title, seeAll: route.map { WatchNowTVSeeAll(height: WatchNowTVCover.height, route: $0) }, gutter: gutter) {
-            ForEach(comics) { comic in
+            ForEach(comics, id: \.listID) { comic in
                 link(comic)
                     .frame(width: MangaLayout.cardWidth)
             }
@@ -588,7 +758,7 @@ struct MangaShelfRow<Content: View>: View {
     private var row: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: Layout.cardSpacing) {
-                ForEach(comics) { comic in
+                ForEach(comics, id: \.listID) { comic in
                     link(comic)
                         .frame(width: MangaLayout.cardWidth)
                 }
@@ -604,13 +774,18 @@ struct MangaShelfRow<Content: View>: View {
 
 /// Shelves that only open comics keep the default link; others can add their own content (a removal menu, say).
 extension MangaShelfRow where Content == MangaComicLink {
-    init(title: String, comics: [MangaComic], captions: [String: String] = [:], showsSource: Bool = false, route: Route? = nil) {
+    init(title: String, comics: [MangaComic], captions: [String: String] = [:], showsSource: Bool = false,
+         newChapters: [String: Int] = [:], remainingChapters: [String: Int] = [:], route: Route? = nil) {
         self.title = title
         self.comics = comics
         self.captions = captions
         self.showsSource = showsSource
+        self.newChapters = newChapters
+        self.remainingChapters = remainingChapters
         self.route = route
-        self.link = { comic in MangaComicLink(comic: comic, caption: captions[comic.identity], showsSource: showsSource) }
+        self.link = { comic in MangaComicLink(comic: comic, caption: captions[comic.identity], showsSource: showsSource,
+                                               newChapters: newChapters[comic.identity] ?? 0,
+                                               remainingChapters: remainingChapters[comic.identity] ?? 0) }
     }
 }
 
@@ -631,7 +806,7 @@ struct MangaShelfPage: View {
         ScrollView {
             if shown.isEmpty && !query.isEmpty { EmptyResults.search(query) }
             LazyVGrid(columns: MangaLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
-                ForEach(shown) { MangaComicLink(comic: $0) }
+                ForEach(shown, id: \.listID) { MangaComicLink(comic: $0) }
             }
             .padding(Layout.gutter)
             .frame(maxWidth: Layout.maxWidth).frame(maxWidth: .infinity)
@@ -644,8 +819,26 @@ struct MangaShelfPage: View {
 
 /// An endless grid of comics: a search, a category, a ranking or an explore list, a page at a time.
 struct MangaComicGrid: View {
-    let load: (MangaCursor?) async throws -> MangaPage
-    var id: String
+    private let load: (MangaCursor?) async throws -> (shelves: [MangaShelf], page: MangaPage)
+    let id: String
+    private let kept: MangaGridKept?
+    private let mixedShelves: Binding<[MangaShelf]>?
+
+    init(load: @escaping (MangaCursor?) async throws -> MangaPage, id: String, kept: MangaGridKept? = nil) {
+        self.load = { ([], try await load($0)) }
+        self.id = id
+        self.kept = kept
+        mixedShelves = nil
+    }
+
+    init(mixed: @escaping (MangaCursor?) async throws -> (shelves: [MangaShelf], page: MangaPage),
+         id: String, shelves: Binding<[MangaShelf]>, kept: MangaGridKept) {
+        load = mixed
+        self.id = id
+        self.kept = kept
+        mixedShelves = shelves
+    }
+
     @State private var comics: [MangaComic] = []
     @State private var next: MangaCursor?
     @State private var finished = false
@@ -655,6 +848,9 @@ struct MangaComicGrid: View {
     /// have the new list's load refused by the `loading` guard, and the old load's cancellation then
     /// landed on the new list as a failure.
     @State private var generation = 0
+    /// The cover-header batches behind the pages shown, cancelled when the list is replaced: their
+    /// covers are gone, and asking the source for them would only queue ahead of the new list's.
+    @State private var prepareTasks: [UUID: Task<Void, Never>] = [:]
     @State private var loadingGeneration: Int?
     /// The list the grid holds: coming back from a comic runs the task again, and resetting then emptied the list
     /// and loaded page 1, so the page jumped back to the top (#4276).
@@ -663,9 +859,9 @@ struct MangaComicGrid: View {
     var body: some View {
         VStack(spacing: 0) {
             LazyVGrid(columns: MangaLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
-                ForEach(comics) { comic in
+                ForEach(comics, id: \.listID) { comic in
                     MangaComicLink(comic: comic)
-                        .onAppear { if comic.id == comics.last?.id { Task { await more() } } }
+                        .onAppear { if comic.listID == comics.last?.listID { Task { await more() } } }
                 }
             }
             .padding(.horizontal, Layout.gutter)
@@ -675,7 +871,20 @@ struct MangaComicGrid: View {
         .task(id: id) {
             if loadedID == id, !comics.isEmpty || finished { return }
             loadedID = id
+            // Restored whole — comics, cursor and finished together — so paging continues
+            // from where it left off instead of restarting at the first page.
+            if let kept, let state = kept.state(for: id), !state.comics.isEmpty || state.finished {
+                mixedShelves?.wrappedValue = state.shelves
+                comics = state.comics; next = state.next; finished = state.finished
+                return
+            }
             await reset()
+        }
+        .onDisappear {
+            // A Load More task can outlive this grid and start another cover batch.
+            generation += 1
+            loading = false
+            cancelPreparations()
         }
     }
 
@@ -694,36 +903,61 @@ struct MangaComicGrid: View {
         }
     }
 
+    private func cancelPreparations() {
+        for task in prepareTasks.values { task.cancel() }
+        prepareTasks.removeAll()
+    }
+
     private func reset() async {
         generation += 1
+        cancelPreparations()
         comics = []; next = nil; finished = false; failure = nil
         await more()
     }
 
     private func more() async {
         let gen = generation
-        guard loadingGeneration != gen, !finished else { return }
+        guard loadingGeneration != gen, !finished, loadedID == id else { return }
+        let request = UUID()
+        kept?.begin(id, request: request)
+        func current() -> Bool {
+            gen == generation && !Task.isCancelled && loadedID == id && kept?.current(id, request: request) != false
+        }
         loadingGeneration = gen
         loading = true; failure = nil
         defer {
+            kept?.end(id, request: request)
             if loadingGeneration == gen { loadingGeneration = nil }
             if gen == generation { loading = false }
         }
         do {
-            let page = try await load(comics.isEmpty ? nil : next)
-            guard gen == generation else { return }
-            let known = Set(comics.map(\.id))
-            let fresh = page.comics.filter { !known.contains($0.id) }
-            if let first = fresh.first { await MangaImages.shared.prepareCovers(source: first.sourceKey, urls: fresh.map(\.cover)) }
-            guard gen == generation else { return }
+            let first = comics.isEmpty
+            let (shelves, page) = try await load(first ? nil : next)
+            guard current() else { return }
+            var known = Set(comics.map(\.listID))
+            let fresh = page.comics.filter { known.insert($0.listID).inserted }
+            for (key, items) in Dictionary(grouping: fresh + (first ? shelves.flatMap(\.comics) : []), by: \.sourceKey) {
+                let urls = items.map(\.cover)
+                let token = MangaImages.shared.expectCoverPreparation(source: key, urls: urls)
+                prepareTasks[token] = Task {
+                    defer {
+                        MangaImages.shared.finishCoverPreparation(source: key, token: token)
+                        prepareTasks[token] = nil
+                    }
+                    await MangaImages.shared.prepareCovers(source: key, urls: urls)
+                }
+            }
+            if first { mixedShelves?.wrappedValue = shelves }
             comics += fresh
             next = page.next
             // A page of nothing new ends paging too: some sources answer every page past the last with the same
             // comics and a cursor, and following it would load forever.
             finished = page.next == nil || fresh.isEmpty
+            kept?.keep(.init(comics: comics, next: next, finished: finished, shelves: mixedShelves?.wrappedValue ?? []),
+                       for: id, request: request)
         } catch is CancellationError {
         } catch {
-            guard gen == generation, !Task.isCancelled else { return }
+            guard current() else { return }
             failure = error.mangaMessage
         }
     }

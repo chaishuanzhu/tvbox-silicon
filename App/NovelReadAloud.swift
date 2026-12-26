@@ -47,10 +47,11 @@ enum NovelSpeechScript {
     }
 }
 
-/// A voice to read with: one of Kokoro's (its speaker index), or the system's.
+/// A voice to read with: one of Kokoro's (its speaker index), the system's, or the viewer's own speech service (#8192).
 enum NovelVoice: Hashable, Identifiable {
     case kokoro(Int)
     case system
+    case ai
 
     static let defaultKokoro = NovelVoice.kokoro(Kokoro.speakers.firstIndex(of: "zf_001") ?? 3)
 
@@ -58,11 +59,13 @@ enum NovelVoice: Hashable, Identifiable {
         switch self {
         case .kokoro(let speaker): "kokoro:" + (Kokoro.speakers.indices.contains(speaker) ? Kokoro.speakers[speaker] : "\(speaker)")
         case .system: "system"
+        case .ai: "ai"
         }
     }
 
     init?(id: String) {
         if id == "system" { self = .system; return }
+        if id == "ai" { self = .ai; return }
         guard id.hasPrefix("kokoro:"), Kokoro.isAvailable else { return nil }
         let name = String(id.dropFirst("kokoro:".count))
         guard let index = Kokoro.speakers.firstIndex(of: name) else { return nil }
@@ -71,10 +74,11 @@ enum NovelVoice: Hashable, Identifiable {
 
     var isKokoro: Bool { if case .kokoro = self { true } else { false } }
 
-    /// "Female 3", "Male 12", "English · Maple", or "System Voice".
+    /// "Female 3", "Male 12", "English · Maple", "System Voice", or "AI Voice".
     var title: String {
         switch self {
         case .system: return L10n.text("System Voice")
+        case .ai: return L10n.text("AI Voice")
         case .kokoro(let speaker):
             guard Kokoro.speakers.indices.contains(speaker) else { return "\(speaker)" }
             let name = Kokoro.speakers[speaker]
@@ -139,7 +143,9 @@ enum NovelSpeechCache {
     private static let limit: Int64 = 400 << 20
 
     static func folder(book: String, voice: NovelVoice) -> URL {
-        root.appending(path: digest(book).prefix(20) + "/" + voice.id.replacingOccurrences(of: ":", with: "-"), directoryHint: .isDirectory)
+        // The AI voice's sounds belong to the service, model and voice set up when they were made: another set-up reads anew.
+        let service = voice == .ai ? NovelAISpeechSettings.stored.map { "-" + digest("\($0.provider.rawValue)|\($0.endpoint)|\($0.model)|\($0.voice)").prefix(12) } ?? "" : ""
+        return root.appending(path: digest(book).prefix(20) + "/" + voice.id.replacingOccurrences(of: ":", with: "-") + service, directoryHint: .isDirectory)
     }
 
     static func file(_ text: String, in folder: URL) -> URL { folder.appending(path: digest(text).prefix(32) + ".pcm") }
@@ -241,6 +247,19 @@ private actor NovelSpeechMaker {
             }
         case .system:
             return try await SystemSpeech.audio(text)
+        case .ai:
+            // The viewer's own service (#8192): one request per sentence, decoded to the same 24 kHz samples so the
+            // player, cache and highlighting don't change. A missing key is checked before the request is built.
+            guard let config = NovelAISpeechSettings.config, config.isComplete else {
+                throw NovelAISpeechError(.missingConfiguration, L10n.text("Set up AI Voice in the voice picker first."))
+            }
+            do {
+                return try await NovelAISpeechClient.shared.audio(for: text, config: config)
+            } catch let error as NovelAISpeechError where error.kind == .network || error.kind == .server {
+                // A dropped connection or a busy moment shouldn't end the reading: one more try after a pause.
+                try await Task.sleep(for: .seconds(1.5))
+                return try await NovelAISpeechClient.shared.audio(for: text, config: config)
+            }
         }
     }
 
@@ -271,8 +290,13 @@ private actor NovelSpeechMaker {
 }
 
 /// The system's voice for Chinese, written to samples at 24 kHz.
-private enum SystemSpeech {
-    @MainActor private static let synthesizer = AVSpeechSynthesizer()
+enum SystemSpeech {
+    @MainActor private static let endings = Endings()
+    @MainActor private static let synthesizer: AVSpeechSynthesizer = {
+        let synthesizer = AVSpeechSynthesizer()
+        synthesizer.delegate = endings
+        return synthesizer
+    }()
 
     static func audio(_ text: String) async throws -> [Float] {
         let collector = Collector()
@@ -281,11 +305,34 @@ private enum SystemSpeech {
             Task { @MainActor in
                 let utterance = AVSpeechUtterance(string: text)
                 utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+                endings.add(collector, for: utterance)
                 synthesizer.write(utterance) { buffer in collector.take(buffer) }
                 // A voice that never answers (no Chinese voice installed) must not hold reading forever.
                 try? await Task.sleep(for: .seconds(15))
                 collector.finish(error: KokoroError.unavailable)
+                endings.remove(utterance)
             }
+        }
+    }
+
+    /// Ends a sentence when the synthesizer says it is done, which comes after its last sound. An empty buffer was the
+    /// only sign before, and macOS 27 ends with a one-frame buffer instead: every sentence then waited out the 15
+    /// seconds, and reading stopped to prepare after each one (#8110).
+    private final class Endings: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var collectors: [ObjectIdentifier: Collector] = [:]
+
+        func add(_ collector: Collector, for utterance: AVSpeechUtterance) {
+            lock.withLock { collectors[ObjectIdentifier(utterance)] = collector }
+        }
+        @discardableResult func remove(_ utterance: AVSpeechUtterance) -> Collector? {
+            lock.withLock { collectors.removeValue(forKey: ObjectIdentifier(utterance)) }
+        }
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+            remove(utterance)?.finish(error: nil)
+        }
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+            remove(utterance)?.finish(error: KokoroError.unavailable)
         }
     }
 
@@ -347,10 +394,12 @@ private enum SystemSpeech {
     private(set) var kokoroFailed = false
     /// A reading asked for before the voice was downloaded: it starts once the download finishes.
     private(set) var waitsForModel = false
-    var sleepTimer: NovelSleepTimer? {
-        didSet { sleepDeadline = sleepTimer.flatMap { if case .minutes(let m) = $0 { Date().addingTimeInterval(Double(m) * 60) } else { nil } } }
-    }
+    var sleepTimer: NovelSleepTimer?
+    /// When the timer stops reading, once it is counting. Nil while reading hasn't started (or is paused):
+    /// the minutes are spent reading, not waiting for the voice or for the listener to come back.
     private(set) var sleepDeadline: Date?
+    /// Minutes still to read when the timer isn't counting yet, or was paused part-way through.
+    @ObservationIgnored private var sleepRemaining: TimeInterval?
 
     var voice: NovelVoice {
         didSet {
@@ -532,6 +581,7 @@ private enum SystemSpeech {
     func pause() {
         resumesAfterInterruption = false
         guard isActive, phase != .paused else { return }
+        freezeSleepTimer()
         output.pause()
         phase = .paused
         updateNowPlaying()
@@ -547,6 +597,7 @@ private enum SystemSpeech {
         phase = scheduled.isEmpty ? .buffering : .playing
         // Time spent paused doesn't count towards the page turned in the middle of a sentence.
         currentStarted = Date()
+        startSleepTimer()
         updateNowPlaying()
     }
 
@@ -567,6 +618,7 @@ private enum SystemSpeech {
         kokoroFailed = false
         current = nil
         sleepTimer = nil
+        sleepDeadline = nil; sleepRemaining = nil
         sleepTask?.cancel(); sleepTask = nil
         pending = nil; waitsForModel = false
         removeRemote()
@@ -662,6 +714,15 @@ private enum SystemSpeech {
                 stopPreview()
             }
         }
+    }
+
+    /// Deletes the downloaded voices and the sound they made (#10143). Reading in one stops first; the panel then offers
+    /// the download again.
+    func deleteVoices() {
+        stopPreview()
+        if voice.isKokoro { stop() }
+        KokoroModel.shared.remove()
+        NovelSpeechCache.removeAll()
     }
 
     func stopPreview() {
@@ -893,21 +954,35 @@ private enum SystemSpeech {
         failure = message
     }
 
+    /// Starts (or resumes) counting the timer's minutes against reading. Called when reading starts and
+    /// when it resumes; a restart mid-reading keeps the deadline it already had.
     private func startSleepTimer() {
-        sleepTask?.cancel()
-        guard let deadline = sleepDeadline else { return }
+        sleepTask?.cancel(); sleepTask = nil
+        guard case .minutes(let minutes) = sleepTimer, phase != .paused, phase != .idle else { return }
+        let deadline = sleepDeadline ?? Date().addingTimeInterval(sleepRemaining ?? Double(minutes) * 60)
+        sleepDeadline = deadline; sleepRemaining = nil
         sleepTask = Task {
             try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
             guard !Task.isCancelled else { return }
+            sleepTimer = nil; sleepDeadline = nil; sleepRemaining = nil
             pause()
-            sleepTimer = nil
         }
     }
 
-    /// Sets the timer and starts it counting.
+    /// Pausing holds the timer where it is: what's left is spent once reading goes on.
+    private func freezeSleepTimer() {
+        if let deadline = sleepDeadline { sleepRemaining = max(0, deadline.timeIntervalSinceNow) }
+        sleepDeadline = nil
+        sleepTask?.cancel(); sleepTask = nil
+    }
+
+    /// Sets the timer. Its minutes count from when reading starts (or goes on), so one set before
+    /// pressing play — or while the voice downloads — hasn't run out by the first sentence.
     func setSleepTimer(_ timer: NovelSleepTimer?) {
         sleepTimer = timer
-        if isActive { startSleepTimer() } else { sleepTask?.cancel() }
+        sleepDeadline = nil; sleepRemaining = nil
+        sleepTask?.cancel(); sleepTask = nil
+        if isActive, phase != .paused { startSleepTimer() }
     }
 
     // MARK: The system
@@ -1036,7 +1111,7 @@ private enum SystemSpeech {
     private func loadCover(of book: NovelBook) {
         cover = (book.id, nil)
         coverTask?.cancel()
-        guard let request = book.coverRequest else { return }
+        guard let request = (NovelStore.shared.shelfBook(book)?.displayBook ?? book).coverRequest else { return }
         coverTask = Task { [weak self] in
             guard let image = await PosterPalette.image(request.url, headers: request.headers, pixels: 600), !Task.isCancelled,
                   let self, self.cover?.book == book.id else { return }
@@ -1076,11 +1151,12 @@ private enum SystemSpeech {
     }
 
     func start(paused: Bool) throws {
+        guard !paused else { return engine.prepare() }
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
         }
-        if !paused { player.play() }
+        player.play()
     }
 
     func resume() throws {
@@ -1088,7 +1164,12 @@ private enum SystemSpeech {
         player.play()
     }
 
-    func pause() { player.pause() }
+    /// The engine pauses too. With only the player paused it went on playing silence, so iOS took the app for one that
+    /// was still playing: a press on AirPods then said Pause again instead of Play (#10130).
+    func pause() {
+        player.pause()
+        engine.pause()
+    }
 
     /// Drops everything queued; their completions still arrive and are ignored by the caller.
     func stop() { player.stop() }

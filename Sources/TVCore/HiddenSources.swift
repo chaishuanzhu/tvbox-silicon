@@ -50,6 +50,11 @@ import Observation
         !lookup.isEmpty && lookup.contains(key(site, origin: origin))
     }
 
+    /// Whether there are `sites` and every one of them is hidden.
+    public func containsAll(_ sites: [Site], origin: URL) -> Bool {
+        !sites.isEmpty && sites.allSatisfy { contains($0, origin: origin) }
+    }
+
     public func contains(_ context: PlaybackHistoryContext) -> Bool {
         guard !lookup.isEmpty else { return false }
         if lookup.contains(key(origin: context.origin, sourceKey: context.sourceKey)) { return true }
@@ -109,6 +114,24 @@ import Observation
 
     /// The saved keys, in order, as iCloud sync compares them.
     public var savedKeys: [String] { keys }
+
+    /// Merges `saved` into another profile's saved list (#5614): keys that profile already hid
+    /// stay, duplicates are dropped, and nothing it hid on its own is unhidden. Returns how many
+    /// keys were added.
+    @discardableResult
+    public static func mergeSavedKeys(_ saved: [String], into defaults: UserDefaults) -> Int {
+        let existing = defaults.stringArray(forKey: storageKey) ?? []
+        var seen = Set(existing)
+        let added = saved.filter { seen.insert($0).inserted }
+        guard !added.isEmpty else { return 0 }
+        defaults.set(existing + added, forKey: storageKey)
+        // A profile not opened since these one-time repairs would show the copied sources again on its first open: the
+        // viewer asked for them to be hidden.
+        defaults.set(true, forKey: autoRestoreKey)
+        defaults.set(true, forKey: builtInRestoreKey)
+        return added.count
+    }
+
     /// The list merged with other devices'.
     public func adopt(_ keys: [String]) {
         guard keys != self.keys else { return }
@@ -157,7 +180,10 @@ extension Site {
     /// raw api nor the raw ext alone tells a repeat from a neighbour
     /// (#6116). With no ext the api alone is the identity, and an empty
     /// api names nothing, so it is never a repeat. An ext that cannot
-    /// be resolved or encoded is never a repeat either.
+    /// be resolved or encoded is never a repeat either. A CatPawOpen bundle's
+    /// sources all have the bundle as their api, and only their path in it tells
+    /// them apart: without it, hiding repeats left one source of the whole
+    /// bundle (#8628).
     public func duplicateKey(origin: URL) -> String? {
         let trimmedAPI = api.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAPI.isEmpty else { return nil }
@@ -169,6 +195,7 @@ extension Site {
         } else {
             resolvedAPI = trimmedAPI
         }
+        let source = resolvedAPI + (raw["catPawOpen"]?.string.map { "\n" + $0 } ?? "")
         let resolvedExt: JSONValue?
         do {
             // A built-in's own ext, not the one it runs with: that one adds the app's language and reads the
@@ -177,11 +204,11 @@ extension Site {
         } catch {
             return nil
         }
-        guard let ext = resolvedExt, !ext.isBlank else { return resolvedAPI }
+        guard let ext = resolvedExt, !ext.isBlank else { return source }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(ext), let text = String(data: data, encoding: .utf8) else { return nil }
-        return resolvedAPI + "\n" + text
+        return source + "\n" + text
     }
 }
 

@@ -1,12 +1,37 @@
 import SwiftUI
 import TVCore
 
+/// Where a docked panel's strips of chips are on screen: a swipe back along one scrolls it, and must not put the panel
+/// away with it (`PlayerPanelDocking`).
+@MainActor final class PlayerPanelStrips {
+    var frames: [UUID: CGRect] = [:]
+}
+
+extension EnvironmentValues {
+    /// Nil outside a docked panel.
+    @Entry var playerPanelStrips: PlayerPanelStrips? = nil
+}
+
+/// On a strip that scrolls sideways (`SourceStrip`): tells the docked panel it is in, if any, where it is.
+struct PlayerPanelStripPlace: ViewModifier {
+    @Environment(\.playerPanelStrips) private var strips
+    @State private var id = UUID()
+    func body(content: Content) -> some View {
+        if let strips {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { strips.frames[id] = $0 }
+                .onDisappear { strips.frames[id] = nil }
+        } else {
+            content
+        }
+    }
+}
+
 #if os(iOS)
 
 /// A page of the player panel (`PlayerPanel`): what one of its root rows or tiles opens. One level under the root, never
 /// deeper; a choice on a page is a list on that page, not another menu.
 enum PlayerPanelPage: Hashable {
-    case source, audio, subtitles, danmaku, picture, skip, episodes, engine, info, speed, sleep
+    case source, audio, subtitles, danmaku, picture, size, skip, episodes, engine, info, speed, sleep
 
     var title: String {
         switch self {
@@ -15,8 +40,9 @@ enum PlayerPanelPage: Hashable {
         case .subtitles: L10n.text("Subtitles")
         case .danmaku: L10n.text("Danmaku")
         case .picture: L10n.text("Picture")
+        case .size: L10n.text("Picture Size")
         case .skip: L10n.text("Skip intro / outro")
-        case .episodes: L10n.text("Episodes")
+        case .episodes: L10n.text("Episodes & Precache")
         case .engine: L10n.text("Player Engine")
         case .info: L10n.text("On-Screen Info")
         case .speed: L10n.text("Playback Speed")
@@ -60,20 +86,30 @@ struct PlayerPanel: View {
     @State private var page: PlayerPanelPage?
 
     @Environment(Store.self) private var store
-    @StoredSetting(VideoFill.key) private var videoFill = VideoFill.fit
-    @StoredSetting(PictureAspect.key) private var pictureAspect = PictureAspect.original
+    /// This title's size, owned by the player (#8257).
+    @Binding var videoFill: VideoFill
+    @Binding var pictureAspect: PictureAspect
+    @StoredSetting(PictureShift.key) private var pictureShift = 0.0
+    // The same two settings as Playback Settings and MobilePlayer, not a separate player preference.
+    @StoredSetting(PictureLevel.key) private var slidesLevels = true
+    @StoredSetting(PictureSlide.episodesKey) private var slidesEpisodes = false
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
     @StoredSetting(NetworkSpeedReadout.key) private var showsNetworkSpeed = false
     @StoredSetting(PlaybackTags.key) private var showsTags = true
     @StoredSetting(PlaybackTags.alwaysKey) private var alwaysShowsTags = false
+    @StoredSetting(PlaybackTags.bottomLeftKey) private var tagsOnBottomLeft = false
     @StoredSetting(PlayerStatusBadge.key) private var showsStatus = true
     @StoredSetting(BatteryPercentage.key) private var batteryPercentage = false
+    @StoredSetting(ConnectionStatus.key) private var showsNetworkType = false
     @StoredSetting(PlayerStatusBadge.alwaysKey) private var alwaysShowsStatus = false
     @StoredSetting(PlayerStatusBadge.transparentKey) private var transparentStatus = false
+    @StoredSetting(PlayerStatusBadge.compactKey) private var compactStatus = false
+    @StoredSetting(NetworkSpeedReadout.alwaysKey) private var alwaysShowsNetworkSpeed = NetworkSpeedReadout.alwaysStandard
+    @StoredSetting(PlayerStatusBadge.topLeftKey) private var statusOnTopLeft = false
     @AppStorage(DanmakuArea.key) private var danmakuArea = DanmakuArea.standard
 
     init(channel: Channel, session: PlaybackSession, inline: Bool, docked: Bool, start: PlayerPanelPage?,
-         showsDanmaku: Binding<Bool>, smoothsVideo: Binding<Bool>, frames: FrameSaver, canSaveFrame: Bool,
+         showsDanmaku: Binding<Bool>, smoothsVideo: Binding<Bool>, videoFill: Binding<VideoFill>, pictureAspect: Binding<PictureAspect>, frames: FrameSaver, canSaveFrame: Bool,
          setSpeed: @escaping (Float) -> Void, perform: @escaping (PlayerPanelAction) -> Void, close: @escaping () -> Void) {
         self.channel = channel
         self.session = session
@@ -81,6 +117,8 @@ struct PlayerPanel: View {
         self.docked = docked
         _showsDanmaku = showsDanmaku
         _smoothsVideo = smoothsVideo
+        _videoFill = videoFill
+        _pictureAspect = pictureAspect
         self.frames = frames
         self.canSaveFrame = canSaveFrame
         self.setSpeed = setSpeed
@@ -105,6 +143,8 @@ struct PlayerPanel: View {
         }
         .animation(.smooth(duration: 0.3), value: page)
         .environment(\.colorScheme, .dark)
+        // A container of its own: without it the name went onto the header's buttons over theirs, Close's among them.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("player.panel")
     }
 
@@ -145,9 +185,13 @@ struct PlayerPanel: View {
             // corners, which cut into the tiles at the grid's corners.
             Section { rows } header: {
                 // Four across where the panel is wide enough (a docked panel is), else three; left-aligned.
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8, alignment: .top)], alignment: .leading, spacing: 8) { tiles }
-                    .textCase(nil)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
+                VStack(alignment: .leading, spacing: 10) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8, alignment: .top)], alignment: .leading, spacing: 8) { tiles }
+                    // By the Smooth Motion tile, which stays bright while Low Power Mode pauses it.
+                    EnhancementPausedNote().font(.footnote).foregroundStyle(Color.white.opacity(0.85))
+                }
+                .textCase(nil)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
             }
         }
     }
@@ -161,21 +205,18 @@ struct PlayerPanel: View {
             }
             .disabled(previous.busy)
         }
+        // Both open the choices, as Sleep Timer does: going through them a tap at a time ran past the one wanted (#9155).
         PlayerPanelTile(symbol: "arrow.up.left.and.arrow.down.right", tint: .indigo, title: videoFill.title,
                         name: L10n.text("Picture Size"), value: videoFill.title, on: videoFill != .fit) {
-            videoFill = videoFill.nextSize
+            page = .size
         }
         .accessibilityIdentifier("player.panel.pictureSize")
         PlayerPanelTile(symbol: "aspectratio", tint: .indigo, title: pictureAspect.title,
                         name: L10n.text("Picture Aspect Ratio"), value: pictureAspect.title, on: pictureAspect != .original) {
-            let all = PictureAspect.allCases
-            pictureAspect = all[((all.firstIndex(of: pictureAspect) ?? 0) + 1) % all.count]
+            page = .size
         }
         .accessibilityIdentifier("player.panel.aspect")
-        let timer = SleepTimer.shared
-        PlayerPanelTile(symbol: "moon.zzz", tint: .cyan, title: sleepTitle(timer), name: L10n.text("Sleep Timer"),
-                        value: timer.status(item: .episode), on: timer.isOn) { page = .sleep }
-            .accessibilityIdentifier("player.panel.sleepTimer")
+        sleepTimerTile
         if VideoEnhancement.offered && VideoEnhancement.canSmooth {
             PlayerPanelTile(symbol: "film.stack", tint: .indigo, title: L10n.text("Smooth Motion"), toggle: smoothsVideo) {
                 smoothsVideo.toggle()
@@ -207,6 +248,24 @@ struct PlayerPanel: View {
                 store.favorites.toggle(item)
             }
         }
+    }
+
+    /// The panel is reachable from both control styles, including small inline/live players.
+    @ViewBuilder private var sleepTimerTile: some View {
+        let timer = SleepTimer.shared
+        if case .at = timer.mode {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                sleepTimerTile(timer, title: timer.remaining(at: context.date) ?? sleepTitle(timer))
+            }
+        } else {
+            sleepTimerTile(timer, title: sleepTitle(timer))
+        }
+    }
+
+    private func sleepTimerTile(_ timer: SleepTimer, title: String) -> some View {
+        PlayerPanelTile(symbol: "moon.zzz", tint: .cyan, title: title, name: L10n.text("Sleep Timer"),
+                        value: timer.isOn ? title : timer.status(item: .episode), on: timer.isOn) { page = .sleep }
+            .accessibilityIdentifier("player.panel.sleepTimer")
     }
 
     /// Sleep Timer's tile: its name while off, else what it was set to ("30 Minutes", "End of Episode").
@@ -273,12 +332,33 @@ struct PlayerPanel: View {
         case .subtitles: subtitlesPage
         case .danmaku: danmakuPage
         case .picture: picturePage
+        case .size: form { sizePickers }
         case .skip: skipPage
         case .episodes: form { CatalogPlaybackItems(channel: channel, session: session, list: true) { EmptyView() } }
         case .engine: form { PlayerEngineMenu(session: session, inline: true) }
         case .info: infoPage
-        case .speed: form { PlayerSpeedPicker(session: session, playingFirst: false, choose: setSpeed) }
-        case .sleep: form { SleepTimerMenu(item: .episode, offersEnd: !session.isLive, inline: true) }
+        case .speed: speedPage
+        case .sleep:
+            form {
+                VideoSleepTimerCountdown()
+                SleepTimerMenu(item: .episode, offersEnd: !session.isLive, inline: true)
+            }
+        }
+    }
+
+    /// The speed page. With fine control on, the slider (#5363) sits over the usual speeds in place of twenty 0.1× rows.
+    private var speedPage: some View {
+        form {
+            if PlaybackSpeed.fineControlEnabled() {
+                Section {
+                    PlayerFineSpeedSlider(speed: session.chosenSpeed, choose: setSpeed)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                } footer: {
+                    Text(L10n.text("Slide up to speed up, down to slow down."))
+                }
+            }
+            PlayerSpeedPicker(session: session, playingFirst: false, choose: setSpeed, offersSlider: true)
         }
     }
 
@@ -293,9 +373,10 @@ struct PlayerPanel: View {
             }
             // A live channel's lines (#6593).
             if session.lines.count > 1 {
+                let names = store.lineNames(session.lines, of: channel)
                 Picker(L10n.text("Lines"), selection: Binding(get: { session.line }, set: { session.choose(line: $0) })) {
-                    ForEach(session.lines.indices, id: \.self) { index in
-                        Text(L10n.text("Line %@", "\(index + 1)")).tag(index)
+                    ForEach(names.indices, id: \.self) { index in
+                        Text(names[index]).tag(index)
                     }
                 }
                 .pickerStyle(.inline)
@@ -368,6 +449,19 @@ struct PlayerPanel: View {
 
     private var picturePage: some View {
         form {
+            // Change the existing gesture without leaving the player (#9101). Both control styles open this panel.
+            Section {
+                Picker(selection: Binding(get: { PictureSlide(levels: slidesLevels, episodes: slidesEpisodes) },
+                                          set: { slidesLevels = $0.setsLevels; slidesEpisodes = $0.switchesEpisodes })) {
+                    Text(L10n.text("Brightness and Volume")).tag(PictureSlide.levels)
+                    Text(L10n.text("Switch Episodes")).tag(PictureSlide.episodes)
+                    Text(L10n.text("Off")).tag(PictureSlide.off)
+                } label: {
+                    Label(L10n.text("Slide Up or Down"), menuIcon: "arrow.up.and.down")
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("player.panel.slide")
+            }
             // iPhone and iPad on OS 26: Sharper Picture, SDR to HDR and Smooth Motion.
             if VideoEnhancement.offered {
                 if VideoEnhancement.canUpscale { PlayerUpscalerMenu(inline: true) }
@@ -376,20 +470,37 @@ struct PlayerPanel: View {
                     Section {
                         Toggle(isOn: $smoothsVideo) { Label(L10n.text("Smooth Motion (60 fps)"), menuIcon: "film.stack") }
                             .settingsSwitch()
+                    } footer: {
+                        EnhancementPausedNote().foregroundStyle(Color.white.opacity(0.85))
                     }
                 }
             }
-            Picker(L10n.text("Picture Size"), selection: $videoFill) {
-                ForEach(VideoFill.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.inline)
-            .accessibilityIdentifier("player.videoFill")
-            Picker(L10n.text("Picture Aspect Ratio"), selection: $pictureAspect) {
-                ForEach(PictureAspect.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.inline)
-            .accessibilityIdentifier("player.pictureAspect")
+            sizePickers
         }
+    }
+
+    /// Picture Size and Picture Aspect Ratio, on the Picture page and on the page their tiles open.
+    @ViewBuilder private var sizePickers: some View {
+        Picker(L10n.text("Picture Size"), selection: $videoFill) {
+            ForEach(VideoFill.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.inline)
+        .accessibilityIdentifier("player.videoFill")
+        // Only Fill has more picture above and below than it shows (#5120).
+        if videoFill == .fill && !inline {
+            Picker(L10n.text("Picture Position"), selection: $pictureShift) {
+                ForEach(PictureShift.choices, id: \.self) { choice in
+                    Text(choice == 0 ? L10n.text("Centred") : L10n.text(choice < 0 ? "Up %lld%%" : "Down %lld%%", Int((abs(choice) * 100).rounded()))).tag(choice)
+                }
+            }
+            .pickerStyle(.inline)
+            .accessibilityIdentifier("player.pictureShift")
+        }
+        Picker(L10n.text("Picture Aspect Ratio"), selection: $pictureAspect) {
+            ForEach(PictureAspect.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.inline)
+        .accessibilityIdentifier("player.pictureAspect")
     }
 
     private var skipPage: some View {
@@ -423,14 +534,24 @@ struct PlayerPanel: View {
                     Toggle(isOn: $showsTags) { Label(L10n.text("Show Video Tags"), menuIcon: "tag") }.settingsSwitch()
                     Toggle(isOn: $alwaysShowsTags) { Label(L10n.text("Always Show Video Tags"), menuIcon: "pin") }
                         .settingsSwitch().disabled(!showsTags)
+                    Toggle(isOn: $tagsOnBottomLeft) { Label(L10n.text("Video Tags on Bottom Left"), menuIcon: "arrow.left.to.line.compact") }
+                        .settingsSwitch().disabled(!showsTags || !alwaysShowsTags)
                 }
                 Section {
                     Toggle(isOn: $showsStatus) { Label(L10n.text("Show Time and Battery"), menuIcon: "battery.75percent") }.settingsSwitch()
                     Toggle(isOn: $batteryPercentage) { Label(L10n.text("Battery Percentage"), menuIcon: "percent") }
                         .settingsSwitch().disabled(!showsStatus)
+                    // Wi-Fi, cellular, a cable or no connection beside the battery (#6793).
+                    Toggle(isOn: $showsNetworkType) { Label(L10n.text("Show Network Type"), menuIcon: "antenna.radiowaves.left.and.right") }
+                        .settingsSwitch().disabled(!showsStatus)
                     Toggle(isOn: $alwaysShowsStatus) { Label(L10n.text("Always Show"), menuIcon: "pin") }
                         .settingsSwitch().disabled(!showsStatus)
                     Toggle(isOn: $transparentStatus) { Label(L10n.text("Transparent Background"), menuIcon: "circle.dashed") }
+                        .settingsSwitch().disabled(!showsStatus || !alwaysShowsStatus)
+                    // One dimmed line with the network speed, when both stay on the picture (#7551).
+                    Toggle(isOn: $compactStatus) { Label(L10n.text("Compact Corner Readout"), menuIcon: "rectangle.fill") }
+                        .settingsSwitch().disabled(!showsStatus || !alwaysShowsStatus || !showsNetworkSpeed || !alwaysShowsNetworkSpeed)
+                    Toggle(isOn: $statusOnTopLeft) { Label(L10n.text("Show on Top Left"), menuIcon: "rectangle.tophalf.inset.filled") }
                         .settingsSwitch().disabled(!showsStatus || !alwaysShowsStatus)
                 }
             }
@@ -450,7 +571,12 @@ struct PlayerPanel: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
         .scrollContentBackground(docked ? .hidden : .automatic)
-        .contentMargins(.horizontal, Self.inset, for: .scrollContent)
+        // Docked, all but a point of the inset is around the list, not the list's own margin: a list trades its margin for
+        // the screen's side safe area (the Dynamic Island's strip) as the panel slides over that strip, so it changed its
+        // width and laid out every row again each frame, and the tiles jumped between three and four across. With no
+        // margin at all, a list draws its rows edge to edge, with square corners.
+        .contentMargins(.horizontal, docked ? 1 : Self.inset, for: .scrollContent)
+        .padding(.horizontal, docked ? Self.inset - 1 : 0)
         .contentMargins(.top, 6, for: .scrollContent)
         .contentMargins(.bottom, Self.inset, for: .scrollContent)
     }
@@ -539,20 +665,33 @@ struct PlayerPanelRow: View {
 struct PlayerPanelDock<Panel: View>: View {
     let close: () -> Void
     @ViewBuilder let panel: () -> Panel
-    @State private var drag: CGFloat = 0
 
-    var body: some View {
-        panel()
+    var body: some View { panel().modifier(PlayerPanelDocking(close: close)) }
+}
+
+/// The docked panel's glass, place and drag. A modifier, so a drag's every move only moves the panel: held by the view
+/// that makes the panel, the drag made the whole panel again each time.
+private struct PlayerPanelDocking: ViewModifier {
+    let close: () -> Void
+    @State private var drag: CGFloat = 0
+    @State private var strips = PlayerPanelStrips()
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.playerPanelStrips, strips)
             .containerRelativeFrame(.horizontal) { width, _ in min(380, width * 0.45) }
             .frame(maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .playerSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous), backed: true)
+            // Classic has no glass to blur the picture, and a label's plate let it and its subtitles show through a whole
+            // page of small text (#9667): the panel's is darker.
+            .playerSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous), backed: true, plate: 0.85)
             // Clear of the screen's top and bottom edges in landscape, where the safe area has no inset at the top.
             .padding(.vertical, 12).padding(.trailing, 10)
             .offset(x: drag)
-            .simultaneousGesture(DragGesture(minimumDistance: 20)
+            .simultaneousGesture(DragGesture(minimumDistance: 20, coordinateSpace: .global)
                 .onChanged { value in
-                    guard value.translation.width > 0, value.translation.width > abs(value.translation.height) else { return }
+                    guard value.translation.width > 0, value.translation.width > abs(value.translation.height),
+                          !strips.frames.values.contains(where: { $0.contains(value.startLocation) }) else { return }
                     drag = value.translation.width
                 }
                 .onEnded { value in
@@ -581,6 +720,13 @@ struct PlayerSpeedPicker: View {
     let session: PlaybackSession
     var playingFirst = true
     let choose: (Float) -> Void
+    /// The fine speed's slider is offered (the speed page shows it, the speed button opens it): with fine control on,
+    /// the list keeps to the usual speeds and the speed playing (#5363). Off, or where there is no slider (Settings),
+    /// the list has every 0.1× step as before.
+    var offersSlider = false
+    /// Opens the slider, from the speed button's menu: a menu can't hold a slider, so it gets a row that opens the
+    /// player panel's speed page.
+    var openSlider: (() -> Void)? = nil
 
     static func label(_ speed: Float) -> String {
         Double(speed).formatted(.number.precision(.fractionLength(0...2))) + "×"
@@ -588,7 +734,8 @@ struct PlayerSpeedPicker: View {
 
     var body: some View {
         let speed = session.chosenSpeed
-        let speeds = PlaybackSpeed.menuSpeeds()
+        let slider = offersSlider && PlaybackSpeed.fineControlEnabled()
+        let speeds = slider ? FineSpeedSlider.menuSpeeds(playing: speed) : PlaybackSpeed.menuSpeeds()
         let offered = playingFirst && speeds.contains(speed) ? [speed] + speeds.filter { $0 != speed } : speeds
         // A line of its own: iOS leaves out the titles of a menu's sections.
         if let limit = session.speedLimit { Text(L10n.text("This video plays at up to %@", Self.label(limit))) }
@@ -596,6 +743,80 @@ struct PlayerSpeedPicker: View {
             ForEach(offered, id: \.self) { Text(Self.label($0)).tag($0) }
         }
         .pickerStyle(.inline)
+        if slider, let openSlider {
+            Button(action: openSlider) { Label(L10n.text("Fine Playback Speed…"), menuIcon: "slider.vertical.3") }
+                .accessibilityIdentifier("player.fineSpeed")
+        }
+    }
+}
+
+/// The fine speed as a vertical slider, as Control Center sets the volume (#5363): drag up for faster, from 0.5× to 2×
+/// in 0.1× steps (`FineSpeedSlider`). The speed shows as the finger moves and is picked when it lets go, so the player
+/// isn't retimed, nor the title's speed saved, at every step on the way. A tap without a drag changes nothing.
+/// VoiceOver swipes up and down a step at a time.
+struct PlayerFineSpeedSlider: View {
+    let speed: Float
+    let choose: (Float) -> Void
+    /// The speed the drag started from and the one it has reached, while a finger is down.
+    @State private var drag: (start: Float, reached: Float)?
+    /// Falls back to false when the system takes the drag away too, which never reaches `onEnded`.
+    @GestureState private var touching = false
+
+    private let length: CGFloat = 176
+    private let width: CGFloat = 72
+
+    var body: some View {
+        let shown = drag?.reached ?? speed
+        let track = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        VStack(spacing: 12) {
+            Text(PlayerSpeedPicker.label(shown))
+                .font(.title2.weight(.semibold)).monospacedDigit()
+                .contentTransition(.numericText())
+            track.fill(.white.opacity(0.14))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(.white).frame(height: length * CGFloat(FineSpeedSlider.fraction(for: shown)))
+                }
+                .overlay(alignment: .bottom) {
+                    Image(systemName: "speedometer")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.black.opacity(0.55))
+                        .padding(.bottom, 14)
+                }
+                .clipShape(track)
+                .frame(width: width, height: length)
+                .contentShape(track)
+                // Over the page's scrolling, so an up-and-down drag sets the speed instead of moving the list.
+                .highPriorityGesture(
+                    // A tap is no drag: it would round 1.25× to a tenth.
+                    DragGesture(minimumDistance: 4)
+                        .updating($touching) { _, touching, _ in touching = true }
+                        .onChanged { gesture in
+                            let start = drag?.start ?? speed
+                            let reached = FineSpeedSlider.speed(from: start, moved: gesture.translation.height, length: length)
+                            drag = (start, reached)
+                        }
+                        .onEnded { _ in
+                            guard let reached = drag?.reached else { return }
+                            drag = nil
+                            if reached != speed { choose(reached) }
+                        }
+                )
+        }
+        .foregroundStyle(.white)
+        .onChange(of: touching) { _, touching in if !touching { drag = nil } }
+        .sensoryFeedback(.selection, trigger: shown)
+        .animation(.snappy(duration: 0.15), value: shown)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.text("Fine Playback Speed"))
+        .accessibilityValue(PlayerSpeedPicker.label(speed))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: if let next = FineSpeedSlider.step(from: speed, faster: true) { choose(next) }
+            case .decrement: if let next = FineSpeedSlider.step(from: speed, faster: false) { choose(next) }
+            @unknown default: break
+            }
+        }
+        .accessibilityIdentifier("player.fineSpeedSlider")
     }
 }
 

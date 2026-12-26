@@ -29,6 +29,25 @@ public struct NovelSource: Codable, Hashable, Sendable, Identifiable {
     public var revision: String
     public var id: String { key }
 
+    /// The pause the source asks for between requests (`concurrentRate`): Legado's "1000" is one every 1000 ms, "2/5000"
+    /// two in 5000 ms. Nil when it sets none.
+    var requestInterval: Duration? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let rate = Self.string(object["concurrentRate"]) ?? (object["concurrentRate"] as? NSNumber)?.stringValue else { return nil }
+        let parts = rate.split(separator: "/").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard let milliseconds = parts.count == 2 ? (parts[0] > 0 ? parts[1] / parts[0] : 0) : parts.first,
+              milliseconds.isFinite, milliseconds > 0 else { return nil }
+        return .milliseconds(Int(min(milliseconds, 60_000)))
+    }
+
+    /// How many requests may be under way at once at that pace: "2/5000" allows two, a plain "1000" one after another.
+    var requestOverlap: Int {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let rate = Self.string(object["concurrentRate"]) else { return 1 }
+        let parts = rate.split(separator: "/").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        return parts.count == 2 ? Int(min(Double(NovelBooks.downloadLanes), max(1, parts[0]))) : 1
+    }
+
     public init?(object: [String: Any]) {
         guard let key = Self.string(object["bookSourceUrl"])?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty,
               JSONSerialization.isValidJSONObject(object),
@@ -49,6 +68,14 @@ public struct NovelSource: Codable, Hashable, Sendable, Identifiable {
         signsIn = !(form.isEmpty || form == "[]") || (login.lowercased().hasPrefix("http") && !login.contains(where: \.isWhitespace))
         json = String(decoding: data, as: UTF8.self)
         revision = PluginChecksum.sha256(data)
+    }
+
+    /// The audiobook sources among `sources` that can be browsed (#10045): the Audiobooks page
+    /// lists these beside the shelf, so a 听书 source is reachable from the listening page itself
+    /// and not only through Novels' explore picker. A searchable-only audio source stays out:
+    /// it has no explore lists to open, and search already asks it.
+    public static func audioExplorable(_ sources: [NovelSource]) -> [NovelSource] {
+        sources.filter { $0.isAudio && $0.explorable }
     }
 
     /// The sources a Legado book source file holds: a JSON array of sources, or one source object.
@@ -230,12 +257,15 @@ public struct NovelSignInOutcome: Codable, Hashable, Sendable {
     public var open: String?
     /// A login page to present in the app so its cookies can be saved.
     public var browser: String?
+    /// A verification-code picture to show and ask about (`java.getVerificationCode`, #5384), as a data address.
+    public var captcha: String?
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         said = ((try? c.decodeIfPresent([String].self, forKey: .said)) ?? nil) ?? []
         values = (try? c.decodeIfPresent([String: String].self, forKey: .values)) ?? nil
         open = (try? c.decodeIfPresent(String.self, forKey: .open)) ?? nil
         browser = (try? c.decodeIfPresent(String.self, forKey: .browser)) ?? nil
+        captcha = (try? c.decodeIfPresent(String.self, forKey: .captcha)) ?? nil
     }
 }
 
@@ -289,15 +319,22 @@ public struct NovelExploreGroup: Hashable, Sendable {
 }
 
 /// An image a chapter refers to. Imported books keep the bytes in the book's own folder and the reader draws
-/// the picture between paragraphs; source books never set this, so nothing changes for them.
+/// the picture between paragraphs. A source book's illustration (#3584) carries its address instead: it is
+/// downloaded into the same folder under `file` the first time the chapter is read, so it reads offline after.
 public struct NovelContentImage: Codable, Hashable, Sendable {
     /// File name inside the book's `Images` folder.
     public var file: String
     /// Original archive path, kept for diagnostics and stable re-imports.
     public var source: String
     public var alt: String
-    public init(file: String, source: String = "", alt: String = "") {
-        self.file = file; self.source = source; self.alt = alt
+    /// A source illustration's address, when the bytes aren't in the book yet. Optional so chapters saved
+    /// before this field existed still decode.
+    public var url: String?
+    /// Headers the address wants (a referer, usually), from the source's image options.
+    public var headers: [String: String]?
+    public init(file: String, source: String = "", alt: String = "", url: String? = nil,
+                headers: [String: String]? = nil) {
+        self.file = file; self.source = source; self.alt = alt; self.url = url; self.headers = headers
     }
 }
 
@@ -305,7 +342,7 @@ public struct NovelContentImage: Codable, Hashable, Sendable {
 public struct NovelContent: Codable, Hashable, Sendable {
     public var title: String
     public var paragraphs: [String]
-    /// EPUB illustrations, indexed by the marker left in `paragraphs`. Optional so chapters saved before this
+    /// Illustrations, indexed by the marker left in `paragraphs`. Optional so chapters saved before this
     /// field existed still decode: `images` is nil and the reader sees only the text, as before.
     public var images: [NovelContentImage]?
 
